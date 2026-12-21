@@ -1,0 +1,11 @@
+{
+  "GridWidth": 28,
+  "GridHeight": 16,
+  "BaseReactionRate": 0.3799,
+  "BaseDiffusionRate": 0.7843,
+  "MutationRate": 0.0792,
+  "InflowMultiplier": 1.5545,
+  "DisturbanceSensitivity": 0.9717,
+  "CarryingCapacity": 2048,
+  "RandomSeed": 1748175425
+}
