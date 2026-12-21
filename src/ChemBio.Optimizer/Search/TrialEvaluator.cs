@@ -44,7 +44,15 @@ internal sealed record TrialEvaluation(
     double WasteShareMid = 0.0,
     double WasteShareEnd = 0.0,
     double DeltaWaste = 0.0,
-    double MeanSpatialStructureScore = 0.0);
+    double MeanSpatialStructureScore = 0.0,
+    double MeanTurnoverRate = 0.0,
+    double MeanNewSpeciesRate = 0.0,
+    double MultiSnapshotSpeciesRatio = 0.0,
+    double MeanIntegrity = 0.0,
+    double SelectionAdvantageScore = 0.0,
+    double SelectionIntegrityAdvantage = 0.0,
+    double SelectionEnergyAdvantage = 0.0,
+    double SelectionSurvivalAdvantage = 0.0);
 
 internal static class TrialEvaluator
 {
@@ -80,10 +88,24 @@ internal static class TrialEvaluator
         string? lastDominantSpecies = null;
         int dominantTurnovers = 0;
 
-        // Multi-tick lineage persistence tracking (adjacent snapshots).
+        // Multi-tick lineage persistence & anti-noise tracking (adjacent snapshots).
         HashSet<string>? prevSnapshotSpecies = null;
+        Dictionary<string, int> speciesSnapshotAppearances = new(StringComparer.Ordinal);
         double persistentSpeciesRatioSum = 0.0;
+        double newSpeciesRateSum = 0.0;
         int persistentSpeciesTransitions = 0;
+
+        // Organism turnover & differential survival tracking (Gen >= 2 vs Gen 1).
+        HashSet<string>? prevOrganismIds = null;
+        HashSet<string>? prevGen2Ids = null;
+        HashSet<string>? prevGen1Ids = null;
+        double turnoverSum = 0.0;
+        int turnoverTransitions = 0;
+        double survivalAdvSum = 0.0;
+        int survivalAdvSamples = 0;
+        double integrityAdvSum = 0.0;
+        double energyAdvSum = 0.0;
+        int traitAdvSamples = 0;
 
         long popSum = 0;
         int aliveTicks = 0;
@@ -245,28 +267,94 @@ internal static class TrialEvaluator
                     ref maxGeneration,
                     ref generationSum,
                     ref generationSamples,
-                    out var currentSpeciesSet);
+                    out var currentSpeciesSet,
+                    out var currentOrganismIds,
+                    out var currentGen2Ids,
+                    out var currentGen1Ids);
 
-                // Multi-tick lineage persistence: fraction of species in this snapshot that were alive in previous snapshot.
+                foreach (var sp in currentSpeciesSet)
+                {
+                    speciesSnapshotAppearances.TryGetValue(sp, out int appCount);
+                    speciesSnapshotAppearances[sp] = appCount + 1;
+                }
+
+                // Multi-tick lineage persistence & anti-noise new species churn rate.
                 if (prevSnapshotSpecies is not null)
                 {
                     persistentSpeciesTransitions++;
                     if (currentSpeciesSet.Count > 0)
                     {
                         int persisted = 0;
+                        int newSpecies = 0;
                         foreach (var sp in currentSpeciesSet)
                         {
                             if (prevSnapshotSpecies.Contains(sp))
                             {
                                 persisted++;
                             }
+                            else
+                            {
+                                newSpecies++;
+                            }
                         }
 
                         persistentSpeciesRatioSum += (double)persisted / currentSpeciesSet.Count;
+                        newSpeciesRateSum += (double)newSpecies / currentSpeciesSet.Count;
                     }
                 }
 
                 prevSnapshotSpecies = currentSpeciesSet;
+
+                // Organism death/replacement turnover rate between adjacent snapshots.
+                if (prevOrganismIds is not null && prevOrganismIds.Count > 0)
+                {
+                    turnoverTransitions++;
+                    int survived = 0;
+                    foreach (var id in prevOrganismIds)
+                    {
+                        if (currentOrganismIds.Contains(id))
+                        {
+                            survived++;
+                        }
+                    }
+
+                    double turnover = 1.0 - ((double)survived / prevOrganismIds.Count);
+                    turnoverSum += Math.Clamp(turnover, 0.0, 1.0);
+                }
+
+                // Differential survival advantage: Gen >= 2 lineages vs Gen 1 random germinations.
+                if (prevGen2Ids is not null && prevGen1Ids is not null &&
+                    prevGen2Ids.Count > 0 && prevGen1Ids.Count > 0)
+                {
+                    int gen2Survived = 0;
+                    foreach (var id in prevGen2Ids)
+                    {
+                        if (currentOrganismIds.Contains(id)) gen2Survived++;
+                    }
+
+                    int gen1Survived = 0;
+                    foreach (var id in prevGen1Ids)
+                    {
+                        if (currentOrganismIds.Contains(id)) gen1Survived++;
+                    }
+
+                    double sGen2 = (double)gen2Survived / prevGen2Ids.Count;
+                    double sGen1 = (double)gen1Survived / prevGen1Ids.Count;
+                    survivalAdvSum += sGen2 - sGen1;
+                    survivalAdvSamples++;
+                }
+
+                if (snapMetrics.HasBothCohorts)
+                {
+                    integrityAdvSum += snapMetrics.Gen2AvgIntegrity - snapMetrics.Gen1AvgIntegrity;
+                    double denomE = snapMetrics.Gen2AvgEnergy + snapMetrics.Gen1AvgEnergy + 1.0;
+                    energyAdvSum += (snapMetrics.Gen2AvgEnergy - snapMetrics.Gen1AvgEnergy) / denomE;
+                    traitAdvSamples++;
+                }
+
+                prevOrganismIds = currentOrganismIds;
+                prevGen2Ids = currentGen2Ids;
+                prevGen1Ids = currentGen1Ids;
 
                 heritableRatioSum += snapMetrics.HeritableRatio;
                 spatialUnimodalSum += 4.0 * snapMetrics.CellEntropy * (1.0 - snapMetrics.CellEntropy);
@@ -324,6 +412,34 @@ internal static class TrialEvaluator
         double persistentSpeciesRatio = persistentSpeciesTransitions > 0
             ? persistentSpeciesRatioSum / persistentSpeciesTransitions
             : 0.0;
+        double meanNewSpeciesRate = persistentSpeciesTransitions > 0
+            ? newSpeciesRateSum / persistentSpeciesTransitions
+            : 0.0;
+        int multiSnapshotSpeciesCount = 0;
+        foreach (var kvp in speciesSnapshotAppearances)
+        {
+            if (kvp.Value >= 2) multiSnapshotSpeciesCount++;
+        }
+
+        double multiSnapshotSpeciesRatio = observedSpecies.Count > 0
+            ? (double)multiSnapshotSpeciesCount / observedSpecies.Count
+            : 0.0;
+
+        double meanTurnoverRate = turnoverTransitions > 0
+            ? turnoverSum / turnoverTransitions
+            : 0.0;
+        double meanIntegrityAdv = traitAdvSamples > 0 ? integrityAdvSum / traitAdvSamples : 0.0;
+        double meanEnergyAdv = traitAdvSamples > 0 ? energyAdvSum / traitAdvSamples : 0.0;
+        double meanSurvivalAdv = survivalAdvSamples > 0 ? survivalAdvSum / survivalAdvSamples : 0.0;
+
+        double selectionAdvantageScore = ComputeSelectionAdvantageScore(
+            traitAdvSamples > 0,
+            survivalAdvSamples > 0,
+            meanIntegrityAdv,
+            meanEnergyAdv,
+            meanSurvivalAdv,
+            integritySumAll / snapDenom);
+
         double meanGeneration = generationSamples > 0 ? generationSum / generationSamples : 1.0;
 
         double meanMacrosPerOrg = macroPerOrgSum / snapDenom;
@@ -337,23 +453,30 @@ internal static class TrialEvaluator
         double meanWasteSecondHalf = wasteSecondHalfCount > 0 ? wasteSecondHalfSum / wasteSecondHalfCount : wasteShareEnd;
         double deltaWaste = Math.Max(0.0, wasteShareEnd - wasteShareMid);
 
-        // 1. BalanceScore (0-100): non-extinction & non-saturation fuse (no fixed target pop, no Gen 1 bonus).
+        double gridArea = Math.Max(1.0, candidate.GridWidth * candidate.GridHeight);
+
+        // 1. BalanceScore (0-100): non-extinction + real environmental elimination pressure (anti-paradise explosion).
         double balanceScore = ComputeBalanceScore(
             survivalRate,
             meanHeadroom,
             explosionRate,
-            finalStats.ActiveOrganismCount,
-            meanIntegrity);
+            meanPop,
+            gridArea,
+            meanTurnoverRate,
+            finalStats.ActiveOrganismCount);
 
-        // 2. SpecializationScore (0-100): true heredity only (no macro count, no role checklist, no unique ID spam).
+        // 2. SpecializationScore (0-100): heredity + lineage persistence + anti-noise + selection advantage.
         double specializationScore = ComputeHeredityScore(
             meanHeritableRatio,
             finalHeritableRatio,
             meanGeneration,
             persistentSpeciesRatio,
+            multiSnapshotSpeciesRatio,
+            meanNewSpeciesRate,
+            selectionAdvantageScore,
             finalStats.ActiveOrganismCount);
 
-        // 3. WasteMembraneScore (0-100): penalize net waste accumulation in 2nd half + steady-state health + membrane integrity.
+        // 3. WasteMembraneScore (0-100): waste homeostasis + unimodal membrane wear/repair pressure.
         double wasteMembraneScore = ComputeWasteHomeostasisScore(
             deltaWaste,
             meanWasteSecondHalf,
@@ -419,7 +542,15 @@ internal static class TrialEvaluator
             WasteShareMid: Sanitize(wasteShareMid),
             WasteShareEnd: Sanitize(wasteShareEnd),
             DeltaWaste: Sanitize(deltaWaste),
-            MeanSpatialStructureScore: Sanitize(meanSpatialUnimodal));
+            MeanSpatialStructureScore: Sanitize(meanSpatialUnimodal),
+            MeanTurnoverRate: Sanitize(meanTurnoverRate),
+            MeanNewSpeciesRate: Sanitize(meanNewSpeciesRate),
+            MultiSnapshotSpeciesRatio: Sanitize(multiSnapshotSpeciesRatio),
+            MeanIntegrity: Sanitize(meanIntegrity),
+            SelectionAdvantageScore: Sanitize(selectionAdvantageScore),
+            SelectionIntegrityAdvantage: Sanitize(meanIntegrityAdv),
+            SelectionEnergyAdvantage: Sanitize(meanEnergyAdv),
+            SelectionSurvivalAdvantage: Sanitize(meanSurvivalAdv));
     }
 
     private static bool IsConservedStats(WorldStats stats)
@@ -554,7 +685,12 @@ internal static class TrialEvaluator
         long IntraDm,
         long EnvDm,
         long IntraSec,
-        long EnvSec);
+        long EnvSec,
+        bool HasBothCohorts,
+        double Gen2AvgIntegrity,
+        double Gen1AvgIntegrity,
+        double Gen2AvgEnergy,
+        double Gen1AvgEnergy);
 
     private static SnapshotMetrics AnalyzeSnapshot(
         WorldRenderSnapshot snapshot,
@@ -566,9 +702,15 @@ internal static class TrialEvaluator
         ref int maxGeneration,
         ref double generationSum,
         ref int generationSamples,
-        out HashSet<string> currentSpeciesSet)
+        out HashSet<string> currentSpeciesSet,
+        out HashSet<string> currentOrganismIds,
+        out HashSet<string> currentGen2Ids,
+        out HashSet<string> currentGen1Ids)
     {
         currentSpeciesSet = new HashSet<string>(StringComparer.Ordinal);
+        currentOrganismIds = new HashSet<string>(StringComparer.Ordinal);
+        currentGen2Ids = new HashSet<string>(StringComparer.Ordinal);
+        currentGen1Ids = new HashSet<string>(StringComparer.Ordinal);
 
         if (snapshot.DominantSpecies.Count > 0)
         {
@@ -598,7 +740,7 @@ internal static class TrialEvaluator
         int count = orgs.Count;
         if (count == 0)
         {
-            return new SnapshotMetrics(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, cellEntropy, 0, envDm, 0, envSec);
+            return new SnapshotMetrics(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, cellEntropy, 0, envDm, 0, envSec, false, 0, 0, 0, 0);
         }
 
         double integritySum = 0.0;
@@ -611,6 +753,11 @@ internal static class TrialEvaluator
         int tmCells = 0;
         int activeTransportCells = 0;
         int heritableCount = 0;
+        int gen1Count = 0;
+        double gen2IntegritySum = 0.0;
+        double gen1IntegritySum = 0.0;
+        double gen2EnergySum = 0.0;
+        double gen1EnergySum = 0.0;
         long intraDm = 0;
         long intraSec = 0;
 
@@ -619,16 +766,33 @@ internal static class TrialEvaluator
             var org = orgs[i];
             observedSpecies.Add(org.SpeciesId);
             currentSpeciesSet.Add(org.SpeciesId);
+            currentOrganismIds.Add(org.OrganismId);
 
-            integritySum += Sanitize(org.BoundaryIntegrity);
-            energySum += Sanitize(org.EnergyReserve);
+            double orgIntegrity = Sanitize(org.BoundaryIntegrity);
+            double orgEnergy = Sanitize(org.EnergyReserve);
+            integritySum += orgIntegrity;
+            energySum += orgEnergy;
             membraneAbSum += org.MembraneBarrierCount;
             intraDm += org.InternalPool.DamagedMolecule;
             intraSec += org.InternalPool.SpentEnergyCarrier;
 
             int gen = Math.Max(1, org.Generation);
             if (gen > maxGeneration) maxGeneration = gen;
-            if (gen >= 2) heritableCount++;
+            if (gen >= 2)
+            {
+                heritableCount++;
+                currentGen2Ids.Add(org.OrganismId);
+                gen2IntegritySum += orgIntegrity;
+                gen2EnergySum += orgEnergy;
+            }
+            else
+            {
+                gen1Count++;
+                currentGen1Ids.Add(org.OrganismId);
+                gen1IntegritySum += orgIntegrity;
+                gen1EnergySum += orgEnergy;
+            }
+
             generationSum += gen;
             generationSamples++;
 
@@ -678,10 +842,13 @@ internal static class TrialEvaluator
         }
 
         double avgEnergy = energySum / count;
+        double avgIntegrity = integritySum / count;
         phaseAcc.AddOrganismEnergy(avgEnergy);
+        phaseAcc.AddOrganismIntegrity(avgIntegrity);
 
+        bool hasBothCohorts = heritableCount > 0 && gen1Count > 0;
         return new SnapshotMetrics(
-            AvgIntegrity: integritySum / count,
+            AvgIntegrity: avgIntegrity,
             AvgEnergy: avgEnergy,
             AvgMacromolecules: (double)totalMacros / count,
             MultiMacroRatio: (double)multiMacroCells / count,
@@ -695,7 +862,12 @@ internal static class TrialEvaluator
             IntraDm: intraDm,
             EnvDm: envDm,
             IntraSec: intraSec,
-            EnvSec: envSec);
+            EnvSec: envSec,
+            HasBothCohorts: hasBothCohorts,
+            Gen2AvgIntegrity: heritableCount > 0 ? gen2IntegritySum / heritableCount : 0.0,
+            Gen1AvgIntegrity: gen1Count > 0 ? gen1IntegritySum / gen1Count : 0.0,
+            Gen2AvgEnergy: heritableCount > 0 ? gen2EnergySum / heritableCount : 0.0,
+            Gen1AvgEnergy: gen1Count > 0 ? gen1EnergySum / gen1Count : 0.0);
     }
 
     private static double ComputeCellDominantEntropy(IReadOnlyList<GridCellSnapshot> cells)
@@ -739,18 +911,25 @@ internal static class TrialEvaluator
         double survivalRate,
         double meanHeadroom,
         double explosionRate,
-        int finalOrganisms,
-        double meanIntegrity)
+        double meanPop,
+        double gridArea,
+        double meanTurnoverRate,
+        int finalOrganisms)
     {
-        double antiExplosion = Math.Clamp(1.0 - (explosionRate * 1.5), 0.0, 1.0);
-        double capacitySafety = (0.50 * meanHeadroom) + (0.50 * antiExplosion);
-        double endViability = finalOrganisms > 0 ? 1.0 : 0.0;
-        double integrityHealth = Math.Clamp(meanIntegrity, 0.0, 1.0);
+        double antiExplosion = Math.Clamp(1.0 - (explosionRate * 1.8), 0.0, 1.0);
+        // Penalize paradise crowding far above natural grid-area carrying density.
+        double densityPerCell = meanPop / Math.Max(1.0, gridArea);
+        double naturalDensity = BandedUnimodal(densityPerCell, lowIdeal: 0.12, highIdeal: 0.65, falloffLow: 0.10, falloffHigh: 0.70);
+        double capacitySafety = (0.45 * meanHeadroom) + (0.30 * antiExplosion) + (0.25 * naturalDensity);
 
-        double raw = (survivalRate * 50.0)
+        // Unimodal organism death/replacement turnover: penalize immortal paradise (≈0) and mass collapse (≈1).
+        double turnoverScore = BandedUnimodal(meanTurnoverRate, lowIdeal: 0.15, highIdeal: 0.55, falloffLow: 0.15, falloffHigh: 0.35);
+
+        double endViability = finalOrganisms > 0 ? 1.0 : 0.0;
+        double raw = (survivalRate * 35.0)
                    + (capacitySafety * 25.0)
-                   + (endViability * 15.0)
-                   + (integrityHealth * 10.0);
+                   + (turnoverScore * 25.0)
+                   + (endViability * 15.0);
 
         if (finalOrganisms == 0)
         {
@@ -760,11 +939,49 @@ internal static class TrialEvaluator
         return Math.Clamp(raw, 0.0, 100.0);
     }
 
+    private static double ComputeSelectionAdvantageScore(
+        bool hasTraitSamples,
+        bool hasSurvivalSamples,
+        double meanIntegrityAdv,
+        double meanEnergyAdv,
+        double meanSurvivalAdv,
+        double fallbackIntegrity)
+    {
+        double scoreSum = 0.0;
+        double weightSum = 0.0;
+
+        if (hasTraitSamples)
+        {
+            double traitAdv = (0.55 * meanIntegrityAdv) + (0.45 * meanEnergyAdv);
+            double traitScore = 0.5 + (0.5 * Math.Tanh(traitAdv * 4.0));
+            scoreSum += traitScore * 0.55;
+            weightSum += 0.55;
+        }
+
+        if (hasSurvivalSamples)
+        {
+            double survScore = 0.5 + (0.5 * Math.Tanh(meanSurvivalAdv * 3.0));
+            scoreSum += survScore * 0.45;
+            weightSum += 0.45;
+        }
+
+        if (weightSum > 0.0)
+        {
+            return Math.Clamp(scoreSum / weightSum, 0.0, 1.0);
+        }
+
+        // If no snapshot had both cohorts side-by-side, return a modest neutral value rather than a free 1.0.
+        return 0.45 * Math.Clamp(fallbackIntegrity, 0.0, 1.0);
+    }
+
     private static double ComputeHeredityScore(
         double meanHeritableRatio,
         double finalHeritableRatio,
         double meanGeneration,
         double persistentSpeciesRatio,
+        double multiSnapshotSpeciesRatio,
+        double meanNewSpeciesRate,
+        double selectionAdvantageScore,
         int finalOrganisms)
     {
         double heritablePart = (0.60 * Math.Clamp(meanHeritableRatio, 0.0, 1.0))
@@ -772,13 +989,18 @@ internal static class TrialEvaluator
 
         // Smooth saturating curve on meanGeneration - 1 (immune to single lucky maxGeneration outlier).
         double g = Math.Max(0.0, meanGeneration - 1.0);
-        double genCurve = g / (g + 2.0);
+        double genCurve = g / (g + 3.0);
 
+        // Anti-noise SNR: reward lineages that survive across multiple snapshots, penalize ephemeral mutation spam.
         double persistence = Math.Clamp(persistentSpeciesRatio, 0.0, 1.0);
+        double multiSnap = Math.Clamp(multiSnapshotSpeciesRatio, 0.0, 1.0);
+        double churnPenalty = Math.Clamp(1.0 - (Math.Max(0.0, meanNewSpeciesRate - 0.35) / 0.65), 0.0, 1.0);
+        double antiNoise = (0.40 * persistence) + (0.40 * multiSnap) + (0.20 * churnPenalty);
 
-        double raw = (heritablePart * 40.0)
-                   + (genCurve * 30.0)
-                   + (persistence * 30.0);
+        double raw = (heritablePart * 20.0)
+                   + (genCurve * 20.0)
+                   + (antiNoise * 35.0)
+                   + (Math.Clamp(selectionAdvantageScore, 0.0, 1.0) * 25.0);
 
         if (finalOrganisms == 0)
         {
@@ -801,16 +1023,16 @@ internal static class TrialEvaluator
         // Smoothly keep waste below suffocation level (no free full marks plateau).
         double lowWasteScore = Math.Clamp(1.0 - (meanWasteSecondHalf / 0.55), 0.0, 1.0);
 
-        // Real intracellular/extracellular membrane dynamics without hard thresholds.
-        double integrityScore = Math.Clamp(meanIntegrity, 0.0, 1.0);
+        // Real membrane wear/repair dynamics: penalize both near-zero wear paradise (0.98-1.0) and collapse (<0.30).
+        double integrityPressure = BandedUnimodal(meanIntegrity, lowIdeal: 0.60, highIdeal: 0.90, falloffLow: 0.35, falloffHigh: 0.10);
         double membraneDynamic = meanMembraneAb > 0.0
             ? Math.Clamp(meanMembraneAb / (meanMembraneAb + 2.0), 0.0, 1.0)
             : 0.0;
 
         double viabilityGuard = finalOrganisms > 0 ? 1.0 : 0.25;
-        double raw = ((nonAccumScore * 45.0)
-                    + (lowWasteScore * 25.0)
-                    + (integrityScore * 20.0)
+        double raw = ((nonAccumScore * 35.0)
+                    + (lowWasteScore * 20.0)
+                    + (integrityPressure * 35.0)
                     + (membraneDynamic * 10.0)) * viabilityGuard;
 
         return Math.Clamp(raw, 0.0, 100.0);
@@ -847,12 +1069,14 @@ internal static class TrialEvaluator
             double energySpread = ComputePhaseSpread(activePhases, p => p.EnergySamples > 0 ? p.MeanEnergy / 20.0 : 0.0);
             double wasteSpread = ComputePhaseSpread(activePhases, p => p.MeanWasteShare);
             double molSpread = ComputeMoleculeDistributionSpread(activePhases);
+            double integritySpread = ComputePhaseSpread(activePhases, p => p.IntegritySamples > 0 ? p.MeanIntegrity : 0.0);
 
             phaseResponse =
-                (0.25 * UnimodalResponse(popSpread, halfScale: 0.05)) +
-                (0.25 * UnimodalResponse(energySpread, halfScale: 0.08)) +
-                (0.25 * UnimodalResponse(wasteSpread, halfScale: 0.04)) +
-                (0.25 * UnimodalResponse(molSpread, halfScale: 0.04));
+                (0.20 * UnimodalResponse(popSpread, halfScale: 0.05)) +
+                (0.20 * UnimodalResponse(energySpread, halfScale: 0.08)) +
+                (0.20 * UnimodalResponse(wasteSpread, halfScale: 0.04)) +
+                (0.20 * UnimodalResponse(molSpread, halfScale: 0.04)) +
+                (0.20 * UnimodalResponse(integritySpread, halfScale: 0.05));
         }
 
         // 3. Recoverability after environmental shocks.
@@ -893,11 +1117,32 @@ internal static class TrialEvaluator
         double recoverability = (0.50 * retention) + (0.50 * rebound);
 
         double viabilityGuard = finalOrganisms > 0 ? 1.0 : 0.25;
-        double raw = ((spatialStructure * 35.0)
-                    + (phaseResponse * 35.0)
+        double raw = ((spatialStructure * 30.0)
+                    + (phaseResponse * 40.0)
                     + (recoverability * 30.0)) * viabilityGuard;
 
         return Math.Clamp(raw, 0.0, 100.0);
+    }
+
+    private static double BandedUnimodal(
+        double x,
+        double lowIdeal,
+        double highIdeal,
+        double falloffLow,
+        double falloffHigh)
+    {
+        if (!double.IsFinite(x)) return 0.0;
+        if (x >= lowIdeal && x <= highIdeal) return 1.0;
+        if (x < lowIdeal)
+        {
+            double t = Math.Clamp((lowIdeal - x) / Math.Max(1e-6, falloffLow), 0.0, 1.0);
+            return Math.Max(0.0, 1.0 - (t * t));
+        }
+        else
+        {
+            double t = Math.Clamp((x - highIdeal) / Math.Max(1e-6, falloffHigh), 0.0, 1.0);
+            return Math.Max(0.0, 1.0 - (t * t));
+        }
     }
 
     /// <summary>
@@ -968,16 +1213,19 @@ internal static class TrialEvaluator
         private double _organismSum;
         private double _wasteShareSum;
         private double _energySum;
+        private double _integritySum;
         private double _cellEntropySum;
 
         public int StatsSamples { get; private set; }
         public int MinOrganisms { get; private set; } = int.MaxValue;
         public int EnergySamples { get; private set; }
+        public int IntegritySamples { get; private set; }
         public int CellEntropySamples { get; private set; }
 
         public double MeanOrganisms => StatsSamples > 0 ? _organismSum / StatsSamples : 0.0;
         public double MeanWasteShare => StatsSamples > 0 ? _wasteShareSum / StatsSamples : 0.0;
         public double MeanEnergy => EnergySamples > 0 ? _energySum / EnergySamples : 0.0;
+        public double MeanIntegrity => IntegritySamples > 0 ? _integritySum / IntegritySamples : 0.0;
 
         public void AddStatsSample(WorldStats stats)
         {
@@ -1004,6 +1252,12 @@ internal static class TrialEvaluator
         {
             EnergySamples++;
             _energySum += Sanitize(avgEnergy);
+        }
+
+        public void AddOrganismIntegrity(double avgIntegrity)
+        {
+            IntegritySamples++;
+            _integritySum += Sanitize(avgIntegrity);
         }
 
         public void AddCellEntropy(double entropy)

@@ -107,28 +107,28 @@ dotnet run --no-build -c Release --project src/ChemBio.Optimizer -- --smoke
 
 ---
 
-## 預設最佳參數（`best_params.json`｜E18 純物理 15 維尋優）
+## 預設最佳參數（`best_params.json`｜E18 選擇壓力演化器 15 維尋優）
 
-經 15 維 Halton 廣域探索 ＋ 兩階段線性／拋物線插值精煉至 `0.01` 精度，6 個獨立保留 seed × 600 ticks 驗證：`MaxDiff = 0`、`Gen ≥ 2` 活體佔比 `85.72%`（期末 `87.70%`）、平均世代 `10.82`、廢物佔比自然穩態下降（`24.46% → 21.10%`）、無預設目標下多條大分子期末佔比自然湧現 `38.43%`（最高單 seed `58.7%`）。
+經 15 維 Halton 廣域探索 ＋ 兩階段線性插值至 `0.01` 精度，6 個獨立保留 seed × 600 ticks 驗證：`MaxDiff = 0`、`Bal = 100.0`、死亡周轉率 `28.3%`、膜完整度 `0.707`、`Gen ≥ 2` 佔比 `79.6%`（平均世代 `9.23`）、廢物佔比自然穩態下降（`dWaste = 0.00%`）、`MutationRate` 由 `0.22` 降至 `0.10`。
 
 | 參數 | 數值 | 說明 |
 | --- | :---: | --- |
-| `GridWidth × GridHeight` | `31 × 20` | 世界模擬網格尺寸 |
-| `BaseReactionRate` | `0.84` | 基礎反應速率 |
-| `BaseDiffusionRate` | `0.27` | 基礎擴散速率 |
-| `MutationRate` | `0.22` | 複製突變率 |
-| `InflowMultiplier` | `2.32` | 外部環境流入倍率 |
-| `DisturbanceSensitivity` | `0.64` | 系統負載干擾靈敏度 |
-| `BaselineFreeScale` | `1.49` | 環境自由分子基底豐度 |
-| `SporeGerminationScale` | `0.71` | 微菌落自然萌發速率 |
-| `MembraneWearScale` | `0.26` | 膜 `AB` 損耗轉 `DM` 倍率 |
-| `OsmoticPressureScale` | `0.98` | 滲透壓對膜壓力倍率 |
-| `ActiveTransportCostScale` | `1.31` | `TC+EC` 主動搬運耗能倍率 |
-| `UpkeepScale` | `1.20` | 實體 `EC → SEC` 基礎代謝倍率 |
-| `SpatialGradientStrength` | `0.14` | 空間分子波動梯度強度 |
-| `EcRiskRewardScale` | `1.66` | 結構 `EC` 效率與錯誤率權衡 |
+| `GridWidth × GridHeight` | `32 × 18` | 世界模擬網格尺寸 |
+| `BaseReactionRate` | `0.54` | 基礎反應速率 |
+| `BaseDiffusionRate` | `0.87` | 基礎擴散速率 |
+| `MutationRate` | `0.10` | 複製突變率 |
+| `InflowMultiplier` | `2.13` | 外部環境流入倍率 |
+| `DisturbanceSensitivity` | `0.74` | 系統負載干擾靈敏度 |
+| `BaselineFreeScale` | `1.19` | 環境自由分子基底豐度 |
+| `SporeGerminationScale` | `1.03` | 微菌落自然萌發速率 |
+| `MembraneWearScale` | `0.35` | 膜 `AB` 損耗轉 `DM` 倍率 |
+| `OsmoticPressureScale` | `0.43` | 滲透壓對膜壓力倍率 |
+| `ActiveTransportCostScale` | `1.21` | `TC+EC` 主動搬運耗能倍率 |
+| `UpkeepScale` | `0.87` | 實體 `EC → SEC` 基礎代謝倍率 |
+| `SpatialGradientStrength` | `0.75` | 空間分子波動梯度強度 |
+| `EcRiskRewardScale` | `2.21` | 結構 `EC` 效率與錯誤率權衡 |
 | `CarryingCapacity` | `2048` | 記憶體保護用族群保險絲 |
-| `RandomSeed` | `26433321` | 基準隨機種子 |
+| `RandomSeed` | `253617021` | 基準隨機種子 |
 
 ---
 
