@@ -1203,7 +1203,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
 
             // 4. Direct macromolecule catalysis (HasCatalyticRole == true, scaled by 1 + EcEfficiencyBonus).
             //    Never spontaneously degrades structural EC inside macromolecules!
-            ExecuteMacromoleculeReactions(org, metrics, reactionEase);
+            ExecuteMacromoleculeReactions(org, ref _cells[cellIdx], metrics, reactionEase);
 
             // 5. HC destruction check against AB protection (may cleave free EC -> SEC or disassemble macro -> DM).
             ApplyHcDestruction(org, metrics);
@@ -1631,6 +1631,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
 
     private void ExecuteMacromoleculeReactions(
         OrganismState org,
+        ref CellState cell,
         CellMetrics metrics,
         double reactionEase)
     {
@@ -1638,6 +1639,8 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         double baseScale = Math.Clamp(_parameters.BaseReactionRate, 0.05, 1.0);
         double easeFactor = Math.Clamp(0.45 + (0.55 * reactionEase), 0.35, 1.45);
         double ecRiskRewardScale = Math.Max(0.0, _parameters.EcRiskRewardScale);
+        double cellEnergy = WorldBiochemistryHelper.ComputeCellEnergyDensity(cell.FreeMolecules, _chemistry);
+        double ambientEnergyDensityTerm = cellEnergy / (1.0 + cellEnergy);
 
         for (int m = 0; m < org.Macromolecules.Count; m++)
         {
@@ -1660,8 +1663,9 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
                     continue;
                 }
 
+                bool isRechargeReaction = rx.Inputs.SpentEnergyCarrier > 0 && rx.Outputs.EnergyCarrier > 0 && rx.EnergyDelta < 0.0;
                 bool consumeCoupledEc = false;
-                if (rx.EnergyDelta < 0.0)
+                if (rx.EnergyDelta < 0.0 && !isRechargeReaction)
                 {
                     if (rx.Inputs.EnergyCarrier == 0 && org.InternalPool.EnergyCarrier > 0)
                     {
@@ -1677,8 +1681,12 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
                     0.0,
                     ((baseScale * 1.15) + (rx.BaseRate * 0.70)) * easeFactor * ecSpeedBoost * (1.15 - (0.50 * rx.ActivationThreshold)));
                 double fireChance = rawDrive / (rawDrive + 0.55);
+                if (isRechargeReaction)
+                {
+                    fireChance *= ambientEnergyDensityTerm;
+                }
 
-                if (_rng.NextDouble() > fireChance)
+                if (fireChance <= 0.0 || _rng.NextDouble() >= fireChance)
                 {
                     continue;
                 }
@@ -2075,7 +2083,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
             return;
         }
 
-        if (org.AgeTicks < 4 || org.BoundaryIntegrity < 0.55 || org.InternalPool.EnergyCarrier <= 0)
+        if (org.AgeTicks < 4 || org.BoundaryIntegrity < 0.55 || org.InternalPool.EnergyCarrier < 1)
         {
             return;
         }
@@ -2096,17 +2104,30 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         var (daughterMacros, mutationEventKind, mutationNote) = BuildDaughterMacromolecules(org, metrics.ReplicationEcErrorRate);
         var macroCost = WorldBiochemistryHelper.ComputeMacromoleculesCost(daughterMacros);
 
-        // Division consumes 1 real physical EC -> SEC (strictly conserved).
-        var fueledPool = org.InternalPool
-            .AddCount(FunctionalMoleculeKind.EnergyCarrier, -1)
-            .AddCount(FunctionalMoleculeKind.SpentEnergyCarrier, 1);
+        // Division consumes 1 EC -> SEC per daughter macromolecule (strictly conserved).
+        int divisionEcCost = Math.Max(1, daughterMacros.Count);
+        bool hasEnoughEc = org.InternalPool.EnergyCarrier >= divisionEcCost;
+        var fueledPool = hasEnoughEc
+            ? org.InternalPool
+                .AddCount(FunctionalMoleculeKind.EnergyCarrier, -divisionEcCost)
+                .AddCount(FunctionalMoleculeKind.SpentEnergyCarrier, divisionEcCost)
+            : org.InternalPool;
 
-        if (!fueledPool.ContainsAtLeast(macroCost))
+        if (!hasEnoughEc || !fueledPool.ContainsAtLeast(macroCost))
         {
             daughterMacros = new List<MacromoleculeMatrix>(org.Macromolecules);
             mutationEventKind = null;
             mutationNote = null;
             macroCost = WorldBiochemistryHelper.ComputeMacromoleculesCost(daughterMacros);
+            divisionEcCost = Math.Max(1, daughterMacros.Count);
+            if (org.InternalPool.EnergyCarrier < divisionEcCost)
+            {
+                return;
+            }
+
+            fueledPool = org.InternalPool
+                .AddCount(FunctionalMoleculeKind.EnergyCarrier, -divisionEcCost)
+                .AddCount(FunctionalMoleculeKind.SpentEnergyCarrier, divisionEcCost);
 
             if (!fueledPool.ContainsAtLeast(macroCost))
             {
@@ -2159,7 +2180,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
             return;
         }
 
-        // Strict conservation across all pools and physical membrane AB (including 1 EC -> SEC division drive).
+        // Strict conservation across all pools and physical membrane AB (including divisionEcCost EC -> SEC division drive).
         org.InternalPool = leftover;
         org.MembraneBarrierCount -= daughterMembraneFromParent;
         int parentReqBarrier = WorldBiochemistryHelper.ComputeRequiredMembraneBarrier(org.Macromolecules.Count);
