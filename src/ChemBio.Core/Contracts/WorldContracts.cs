@@ -11,6 +11,14 @@ public sealed record SimulationParameters
     public double DisturbanceSensitivity { get; init; } = 0.5;
     public int CarryingCapacity { get; init; } = 64;
     public int RandomSeed { get; init; } = 42;
+    public double BaselineFreeScale { get; init; } = 1.0;
+    public double SporeGerminationScale { get; init; } = 1.0;
+    public double MembraneWearScale { get; init; } = 1.0;
+    public double OsmoticPressureScale { get; init; } = 1.0;
+    public double ActiveTransportCostScale { get; init; } = 1.0;
+    public double UpkeepScale { get; init; } = 1.0;
+    public double SpatialGradientStrength { get; init; } = 0.0;
+    public double EcRiskRewardScale { get; init; } = 1.0;
 }
 
 public readonly record struct GridCellSnapshot(

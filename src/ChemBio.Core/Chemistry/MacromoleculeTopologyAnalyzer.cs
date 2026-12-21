@@ -41,6 +41,10 @@ internal static class MacromoleculeTopologyAnalyzer
 {
     public const double MinDissipationLoss = 0.05;
     private const double EnergyTolerance = 1e-9;
+    // Reference maximum covalent valence from MoleculeBiochemistryTable (AB/CR/TC = 4).
+    private const double MaxBondValence = 4.0;
+    // Maximum |Polarity| at which a negative-polarity, max-valence molecule behaves as an interfacial carrier.
+    private const double InterfacePolarityMargin = 0.5;
 
     public static EvaluatedMacromoleculeData Analyze(MacromoleculeMatrix matrix)
     {
@@ -77,12 +81,15 @@ internal static class MacromoleculeTopologyAnalyzer
 
         int perimeterCells = 0;
         int perimeterOccupied = 0;
-        int perimeterAmphiphilic = 0;
-        int perimeterTransport = 0;
-        int perimeterCleavers = 0;
+        double perimeterHydrophobicSeal = 0.0;
+        double perimeterChannelWeight = 0.0;
+        double perimeterCleaverWeight = 0.0;
         int interiorOccupied = 0;
         int catalyticCoreCount = 0;
         int valenceOverflowCount = 0;
+
+        var adjacentBondCounts = new int[MoleculeBiochemistryTable.CategoryCount + 1, MoleculeBiochemistryTable.CategoryCount + 1];
+        double ecBondCouplingStrength = 0.0;
 
         int structuralSealCount = 0;
         int activeSiteCount = 0;
@@ -179,17 +186,16 @@ internal static class MacromoleculeTopologyAnalyzer
                 {
                     perimeterOccupied++;
                     perimeterPolaritySum += def.Polarity;
-                    if (cell == FunctionalMoleculeKind.AmphiphilicBarrier)
+                    double valenceRatio = def.BondValence / MaxBondValence;
+                    double resilience = 1.0 - def.DegradationSensitivity;
+                    if (def.Polarity < 0.0)
                     {
-                        perimeterAmphiphilic++;
+                        perimeterHydrophobicSeal += (-def.Polarity) * valenceRatio * resilience;
+                        perimeterChannelWeight += (1.0 - Math.Abs(def.Polarity)) * valenceRatio * resilience;
                     }
-                    else if (cell == FunctionalMoleculeKind.TransmembraneCarrier)
+                    else if (def.ChargeBias < 0.0)
                     {
-                        perimeterTransport++;
-                    }
-                    else if (cell == FunctionalMoleculeKind.HydrolyticCleaver)
-                    {
-                        perimeterCleavers++;
+                        perimeterCleaverWeight += def.Polarity * def.DegradationSensitivity * (-def.ChargeBias);
                     }
                 }
                 else
@@ -203,9 +209,21 @@ internal static class MacromoleculeTopologyAnalyzer
         void AccumulateEdge(FunctionalMoleculeKind u, FunctionalMoleculeKind v, bool touchesInterior)
         {
             var interaction = MoleculeBiochemistryTable.GetInteraction(u, v);
+            var defU = MoleculeBiochemistryTable.GetDefinition(u);
+            var defV = MoleculeBiochemistryTable.GetDefinition(v);
             bondCount++;
             affinitySum += interaction.BondAffinity;
             activationLoweringSum += interaction.ActivationLowering;
+
+            int lo = Math.Min((int)u, (int)v);
+            int hi = Math.Max((int)u, (int)v);
+            adjacentBondCounts[lo, hi]++;
+
+            if (interaction.CouplingMode != CouplingMode.None &&
+                (u == FunctionalMoleculeKind.EnergyCarrier || v == FunctionalMoleculeKind.EnergyCarrier))
+            {
+                ecBondCouplingStrength += interaction.CouplingStrength;
+            }
 
             switch (interaction.CouplingMode)
             {
@@ -244,9 +262,8 @@ internal static class MacromoleculeTopologyAnalyzer
                     break;
             }
 
-            if ((u == FunctionalMoleculeKind.TransmembraneCarrier || v == FunctionalMoleculeKind.TransmembraneCarrier) &&
-                u != FunctionalMoleculeKind.HydrolyticCleaver &&
-                v != FunctionalMoleculeKind.HydrolyticCleaver)
+            if (interaction.CouplingMode is not (CouplingMode.CleavageStress or CouplingMode.None) &&
+                (IsCarrierInterface(defU) || IsCarrierInterface(defV)))
             {
                 transportBridgeCount++;
             }
@@ -265,11 +282,17 @@ internal static class MacromoleculeTopologyAnalyzer
         double meanEnergy = totalEnergySum / nonEmptyCount;
 
         double perimeterSealRatio = perimeterOccupied > 0
-            ? Math.Clamp((perimeterAmphiphilic + (0.85 * perimeterTransport)) / perimeterOccupied, 0.0, 1.0)
+            ? Math.Clamp((perimeterHydrophobicSeal + perimeterChannelWeight) / perimeterOccupied, 0.0, 1.0)
             : 0.0;
-        double abSealRatio = perimeterOccupied > 0 ? (double)perimeterAmphiphilic / perimeterOccupied : 0.0;
-        double tcPerimeterRatio = perimeterOccupied > 0 ? (double)perimeterTransport / perimeterOccupied : 0.0;
-        double perimeterCleaverExposure = perimeterOccupied > 0 ? (double)perimeterCleavers / perimeterOccupied : 0.0;
+        double abSealRatio = perimeterOccupied > 0
+            ? Math.Clamp(perimeterHydrophobicSeal / perimeterOccupied, 0.0, 1.0)
+            : 0.0;
+        double tcPerimeterRatio = perimeterOccupied > 0
+            ? Math.Clamp(perimeterChannelWeight / perimeterOccupied, 0.0, 1.0)
+            : 0.0;
+        double perimeterCleaverExposure = perimeterOccupied > 0
+            ? Math.Clamp(perimeterCleaverWeight / perimeterOccupied, 0.0, 1.0)
+            : 0.0;
         double perimeterDensity = perimeterCells > 0 ? (double)perimeterOccupied / perimeterCells : 0.0;
         double occupancyRatio = (double)nonEmptyCount / (rows * cols);
         double edgeCohesion = totalPossibleBonds > 0 ? (double)bondCount / totalPossibleBonds : 0.5;
@@ -345,40 +368,32 @@ internal static class MacromoleculeTopologyAnalyzer
             cleavageStressStrength,
             structuralSealStrength);
 
-        var reactions = DeriveConservedReactions(cost, topology);
+        var reactions = DeriveConservedReactions(adjacentBondCounts, topology);
         var (hasMembraneRole, hasActiveTransportDrive, gatePermeability, tcAlBonus, tcHcBonus) =
-            AnalyzeTransmembraneGating(matrix, cost, permeability);
+            AnalyzeTransmembraneGating(matrix, cost);
 
-        double ecShare = (double)cost.EnergyCarrier / nonEmptyCount;
-        double abShare = (double)cost.AmphiphilicBarrier / nonEmptyCount;
-        double hcShare = (double)cost.HydrolyticCleaver / nonEmptyCount;
-        double alShare = (double)cost.AllostericLigand / nonEmptyCount;
+        var ecDef = MoleculeBiochemistryTable.GetDefinition(FunctionalMoleculeKind.EnergyCarrier);
+        var abDef = MoleculeBiochemistryTable.GetDefinition(FunctionalMoleculeKind.AmphiphilicBarrier);
 
         bool hasCatalyticRole = cost.CatalyticResidue > 0 && reactions.Count > 0;
-        bool hasReplicationRole = cost.TemplateMonomer > 0;
+        bool hasReplicationRole = cost.TemplateMonomer > 0 && topology.TemplatePairingCount > 0;
 
-        // EC dual positioning on macromolecules: boosts catalytic efficiency AND error rate simultaneously,
+        // EC dual positioning on macromolecules: derived strictly from actual adjacent EC bond coupling,
         // without spontaneously decaying into SEC.
-        double ecEfficiencyBonus = cost.EnergyCarrier > 0
-            ? 0.85 * PseudoChemistryRules.SmoothSaturate((ecShare * 0.60) + (0.25 * PseudoChemistryRules.SmoothSaturate(cost.EnergyCarrier * 0.04, 0.25)), 0.85)
-            : 0.0;
-        double ecErrorRateBonus = cost.EnergyCarrier > 0
-            ? 0.65 * PseudoChemistryRules.SmoothSaturate((ecShare * 0.45) + (0.20 * PseudoChemistryRules.SmoothSaturate(cost.EnergyCarrier * 0.03, 0.20)), 0.65)
+        double ecSaturation = PseudoChemistryRules.SmoothSaturate(ecBondCouplingStrength, ecDef.BaseEnergyContent);
+        double ecEfficiencyBonus = ecSaturation;
+        double ecErrorRateBonus = ecDef.DegradationSensitivity * ecSaturation;
+
+        // AB protection requires actual structural seal bonds, scaled by seal coupling strength and AB valence.
+        double abProtectionFactor = cost.AmphiphilicBarrier > 0 && topology.StructuralSealStrength > 0.0
+            ? PseudoChemistryRules.SmoothSaturate(
+                topology.StructuralSealStrength + (perimeterSealRatio * topology.StructuralSealCount),
+                abDef.BondValence)
             : 0.0;
 
-        double abProtectionFactor = cost.AmphiphilicBarrier > 0
-            ? 0.90 * PseudoChemistryRules.SmoothSaturate((abShare * 0.65) + (perimeterSealRatio * 0.25), 0.90)
-            : 0.0;
-
-        double baseHcDestruction = cost.HydrolyticCleaver > 0
-            ? (hcShare * 0.70) + (cleavageStressCount * 0.06)
-            : 0.0;
-        double hcDestructionFactor = PseudoChemistryRules.SmoothSaturate(baseHcDestruction + tcHcBonus, 0.65);
-
-        double baseAlSensitivity = cost.AllostericLigand > 0
-            ? (alShare * 0.60) + (regulatoryGateCount * 0.06)
-            : 0.0;
-        double alGateSensitivity = PseudoChemistryRules.SmoothSaturate(baseAlSensitivity + tcAlBonus, 0.65);
+        // Smooth saturation curves naturally converging in [0, 1) without artificial hard caps.
+        double hcDestructionFactor = PseudoChemistryRules.SmoothSaturate(topology.CleavageStressStrength + tcHcBonus, 1.0);
+        double alGateSensitivity = PseudoChemistryRules.SmoothSaturate(topology.RegulatoryGateStrength + tcAlBonus, 1.0);
 
         var motif = ComputeColorMotif(
             cost,
@@ -412,15 +427,39 @@ internal static class MacromoleculeTopologyAnalyzer
     }
 
     private static ReadOnlyCollection<ReactionEquation> DeriveConservedReactions(
-        MoleculePool cost,
+        int[,] adjacentBondCounts,
         TopologyMetrics topology)
     {
         var reactions = new List<ReactionEquation>(10);
         double actLower = topology.MeanActivationLowering;
 
-        // 1. Redox-coupled SEC recharging: SEC + RM -> EC + RM (endergonic; never a perpetual motion machine)
-        if (topology.RedoxCoupleCount > 0)
+        int GetPairCount(FunctionalMoleculeKind a, FunctionalMoleculeKind b)
         {
+            int lo = Math.Min((int)a, (int)b);
+            int hi = Math.Max((int)a, (int)b);
+            return adjacentBondCounts[lo, hi];
+        }
+
+        double GetPairStrength(FunctionalMoleculeKind a, FunctionalMoleculeKind b) =>
+            MoleculeBiochemistryTable.GetInteraction(a, b).CouplingStrength;
+
+        // 1. Redox-coupled SEC recharging: SEC + RM -> EC + RM (endergonic; never a perpetual motion machine).
+        // Derived only when RM is actually adjacent to a distinct reactive partner (CR/EC/SEC/AL/TC).
+        int rmCr = GetPairCount(FunctionalMoleculeKind.RedoxMediator, FunctionalMoleculeKind.CatalyticResidue);
+        int rmEc = GetPairCount(FunctionalMoleculeKind.RedoxMediator, FunctionalMoleculeKind.EnergyCarrier);
+        int rmSec = GetPairCount(FunctionalMoleculeKind.RedoxMediator, FunctionalMoleculeKind.SpentEnergyCarrier);
+        int rmAl = GetPairCount(FunctionalMoleculeKind.RedoxMediator, FunctionalMoleculeKind.AllostericLigand);
+        int rmTc = GetPairCount(FunctionalMoleculeKind.RedoxMediator, FunctionalMoleculeKind.TransmembraneCarrier);
+        int rmReactiveBonds = rmCr + rmEc + rmSec + rmAl + rmTc;
+        if (rmReactiveBonds > 0)
+        {
+            double rmCouplingStrength =
+                (rmCr * GetPairStrength(FunctionalMoleculeKind.RedoxMediator, FunctionalMoleculeKind.CatalyticResidue)) +
+                (rmEc * GetPairStrength(FunctionalMoleculeKind.RedoxMediator, FunctionalMoleculeKind.EnergyCarrier)) +
+                (rmSec * GetPairStrength(FunctionalMoleculeKind.RedoxMediator, FunctionalMoleculeKind.SpentEnergyCarrier)) +
+                (rmAl * GetPairStrength(FunctionalMoleculeKind.RedoxMediator, FunctionalMoleculeKind.AllostericLigand)) +
+                (rmTc * GetPairStrength(FunctionalMoleculeKind.RedoxMediator, FunctionalMoleculeKind.TransmembraneCarrier));
+
             var inputs = MoleculePool.Empty
                 .WithCount(FunctionalMoleculeKind.SpentEnergyCarrier, 1)
                 .WithCount(FunctionalMoleculeKind.RedoxMediator, 1);
@@ -430,123 +469,128 @@ internal static class MacromoleculeTopologyAnalyzer
 
             double loss = ComputeDissipationLoss(0.16, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
             double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
-            double rate = SmoothRate(0.18, (topology.RedoxCoupleCount * 0.045) + (topology.RedoxCoupleStrength * 0.03), 0.85);
+            double rate = SmoothRate(0.18, (rmReactiveBonds * 0.045) + (rmCouplingStrength * 0.03), 0.85);
             double threshold = ComputeActivationThreshold(0.58, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
             AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
         }
 
-        // 2. Catalytic barrier (AB) synthesis: does not force-depend on EC!
-        if (topology.ActiveSiteCount > 0)
+        // Every remaining reaction strictly requires its exact reactant pair (u, v) to be physically adjacent.
+        // 2a. EC-powered catalytic barrier synthesis: CR + EC -> AB + SEC
+        int crEc = GetPairCount(FunctionalMoleculeKind.CatalyticResidue, FunctionalMoleculeKind.EnergyCarrier);
+        if (crEc > 0)
         {
-            // 2a. EC-powered accelerated route: CR + EC -> AB + SEC
-            if (topology.EnergyTransferCount > 0)
-            {
-                var inputs = MoleculePool.Empty
-                    .WithCount(FunctionalMoleculeKind.CatalyticResidue, 1)
-                    .WithCount(FunctionalMoleculeKind.EnergyCarrier, 1);
-                var outputs = MoleculePool.Empty
-                    .WithCount(FunctionalMoleculeKind.AmphiphilicBarrier, 1)
-                    .WithCount(FunctionalMoleculeKind.SpentEnergyCarrier, 1);
+            var inputs = MoleculePool.Empty
+                .WithCount(FunctionalMoleculeKind.CatalyticResidue, 1)
+                .WithCount(FunctionalMoleculeKind.EnergyCarrier, 1);
+            var outputs = MoleculePool.Empty
+                .WithCount(FunctionalMoleculeKind.AmphiphilicBarrier, 1)
+                .WithCount(FunctionalMoleculeKind.SpentEnergyCarrier, 1);
 
-                double loss = ComputeDissipationLoss(0.14, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
-                double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
-                double rate = SmoothRate(0.18, ((topology.ActiveSiteCount + topology.EnergyTransferCount) * 0.035) + (topology.ActiveSiteStrength * 0.02), 0.85);
-                double threshold = ComputeActivationThreshold(0.48, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
-                AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
-            }
-
-            // 2b. EC-independent alternative route: CR + AL -> AB + CR
-            {
-                var inputs = MoleculePool.Empty
-                    .WithCount(FunctionalMoleculeKind.CatalyticResidue, 1)
-                    .WithCount(FunctionalMoleculeKind.AllostericLigand, 1);
-                var outputs = MoleculePool.Empty
-                    .WithCount(FunctionalMoleculeKind.AmphiphilicBarrier, 1)
-                    .WithCount(FunctionalMoleculeKind.CatalyticResidue, 1);
-
-                double loss = ComputeDissipationLoss(0.08, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
-                double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
-                double rate = SmoothRate(0.14, (topology.ActiveSiteCount * 0.032) + (topology.ActiveSiteStrength * 0.02), 0.78);
-                double threshold = ComputeActivationThreshold(0.52, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
-                AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
-            }
+            double strength = crEc * GetPairStrength(FunctionalMoleculeKind.CatalyticResidue, FunctionalMoleculeKind.EnergyCarrier);
+            double loss = ComputeDissipationLoss(0.14, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
+            double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
+            double rate = SmoothRate(0.18, (crEc * 0.035) + (strength * 0.02), 0.85);
+            double threshold = ComputeActivationThreshold(0.48, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
+            AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
         }
 
-        // 3. Template monomer (TM) synthesis: EC-independent + EC-accelerated routes
-        if (topology.TemplatePairingCount > 0)
+        // 2b. EC-independent barrier synthesis: CR + AL -> AB + CR
+        int crAl = GetPairCount(FunctionalMoleculeKind.CatalyticResidue, FunctionalMoleculeKind.AllostericLigand);
+        if (crAl > 0)
         {
-            // 3a. EC-independent route: RM + AL -> TM + CR
-            {
-                var inputs = MoleculePool.Empty
-                    .WithCount(FunctionalMoleculeKind.RedoxMediator, 1)
-                    .WithCount(FunctionalMoleculeKind.AllostericLigand, 1);
-                var outputs = MoleculePool.Empty
-                    .WithCount(FunctionalMoleculeKind.TemplateMonomer, 1)
-                    .WithCount(FunctionalMoleculeKind.CatalyticResidue, 1);
+            var inputs = MoleculePool.Empty
+                .WithCount(FunctionalMoleculeKind.CatalyticResidue, 1)
+                .WithCount(FunctionalMoleculeKind.AllostericLigand, 1);
+            var outputs = MoleculePool.Empty
+                .WithCount(FunctionalMoleculeKind.AmphiphilicBarrier, 1)
+                .WithCount(FunctionalMoleculeKind.CatalyticResidue, 1);
 
-                double loss = ComputeDissipationLoss(0.16, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
-                double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
-                double rate = SmoothRate(0.13, (topology.TemplatePairingCount * 0.045) + (topology.TemplatePairingStrength * 0.02), 0.76);
-                double threshold = ComputeActivationThreshold(0.60, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
-                AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
-            }
-
-            // 3b. EC-accelerated route: EC + AL -> TM + SEC
-            if (topology.EnergyTransferCount > 0)
-            {
-                var inputs = MoleculePool.Empty
-                    .WithCount(FunctionalMoleculeKind.EnergyCarrier, 1)
-                    .WithCount(FunctionalMoleculeKind.AllostericLigand, 1);
-                var outputs = MoleculePool.Empty
-                    .WithCount(FunctionalMoleculeKind.TemplateMonomer, 1)
-                    .WithCount(FunctionalMoleculeKind.SpentEnergyCarrier, 1);
-
-                double loss = ComputeDissipationLoss(0.18, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
-                double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
-                double rate = SmoothRate(0.16, (topology.TemplatePairingCount * 0.05) + (topology.EnergyTransferStrength * 0.025), 0.82);
-                double threshold = ComputeActivationThreshold(0.54, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
-                AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
-            }
+            double strength = crAl * GetPairStrength(FunctionalMoleculeKind.CatalyticResidue, FunctionalMoleculeKind.AllostericLigand);
+            double loss = ComputeDissipationLoss(0.08, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
+            double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
+            double rate = SmoothRate(0.14, (crAl * 0.032) + (strength * 0.02), 0.78);
+            double threshold = ComputeActivationThreshold(0.52, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
+            AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
         }
 
-        // 4. Hydrolytic cleavage / disassembly: damages AB -> DM and discharges EC -> SEC
-        if (topology.CleavageStressCount > 0)
+        // 3a. EC-independent template monomer synthesis: RM + AL -> TM + CR
+        if (rmAl > 0)
         {
-            // 4a. AB + HC -> DM + HC
-            {
-                var inputs = MoleculePool.Empty
-                    .WithCount(FunctionalMoleculeKind.AmphiphilicBarrier, 1)
-                    .WithCount(FunctionalMoleculeKind.HydrolyticCleaver, 1);
-                var outputs = MoleculePool.Empty
-                    .WithCount(FunctionalMoleculeKind.DamagedMolecule, 1)
-                    .WithCount(FunctionalMoleculeKind.HydrolyticCleaver, 1);
+            var inputs = MoleculePool.Empty
+                .WithCount(FunctionalMoleculeKind.RedoxMediator, 1)
+                .WithCount(FunctionalMoleculeKind.AllostericLigand, 1);
+            var outputs = MoleculePool.Empty
+                .WithCount(FunctionalMoleculeKind.TemplateMonomer, 1)
+                .WithCount(FunctionalMoleculeKind.CatalyticResidue, 1);
 
-                double loss = ComputeDissipationLoss(0.18, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
-                double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
-                double rate = SmoothRate(0.15, (topology.CleavageStressCount * 0.038) + (topology.CleavageStressStrength * 0.022), 0.82);
-                double threshold = ComputeActivationThreshold(0.46, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower * 0.7);
-                AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
-            }
-
-            // 4b. EC + HC -> SEC + HC
-            {
-                var inputs = MoleculePool.Empty
-                    .WithCount(FunctionalMoleculeKind.EnergyCarrier, 1)
-                    .WithCount(FunctionalMoleculeKind.HydrolyticCleaver, 1);
-                var outputs = MoleculePool.Empty
-                    .WithCount(FunctionalMoleculeKind.SpentEnergyCarrier, 1)
-                    .WithCount(FunctionalMoleculeKind.HydrolyticCleaver, 1);
-
-                double loss = ComputeDissipationLoss(0.20, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
-                double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
-                double rate = SmoothRate(0.16, (topology.CleavageStressCount * 0.04) + (topology.CleavageStressStrength * 0.025), 0.85);
-                double threshold = ComputeActivationThreshold(0.42, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower * 0.6);
-                AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
-            }
+            double strength = rmAl * GetPairStrength(FunctionalMoleculeKind.RedoxMediator, FunctionalMoleculeKind.AllostericLigand);
+            double loss = ComputeDissipationLoss(0.16, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
+            double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
+            double rate = SmoothRate(0.13, (rmAl * 0.045) + (strength * 0.02), 0.76);
+            double threshold = ComputeActivationThreshold(0.60, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
+            AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
         }
 
-        // 5. Membrane-coupled redox priming (EC-independent): TC + AL -> RM + TC
-        if (topology.TransportBridgeCount > 0)
+        // 3b. EC-accelerated template monomer synthesis: EC + AL -> TM + SEC
+        int ecAl = GetPairCount(FunctionalMoleculeKind.EnergyCarrier, FunctionalMoleculeKind.AllostericLigand);
+        if (ecAl > 0)
+        {
+            var inputs = MoleculePool.Empty
+                .WithCount(FunctionalMoleculeKind.EnergyCarrier, 1)
+                .WithCount(FunctionalMoleculeKind.AllostericLigand, 1);
+            var outputs = MoleculePool.Empty
+                .WithCount(FunctionalMoleculeKind.TemplateMonomer, 1)
+                .WithCount(FunctionalMoleculeKind.SpentEnergyCarrier, 1);
+
+            double strength = ecAl * GetPairStrength(FunctionalMoleculeKind.EnergyCarrier, FunctionalMoleculeKind.AllostericLigand);
+            double loss = ComputeDissipationLoss(0.18, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
+            double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
+            double rate = SmoothRate(0.16, (ecAl * 0.05) + (strength * 0.025), 0.82);
+            double threshold = ComputeActivationThreshold(0.54, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
+            AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
+        }
+
+        // 4a. Hydrolytic cleavage of barrier: AB + HC -> DM + HC
+        int abHc = GetPairCount(FunctionalMoleculeKind.AmphiphilicBarrier, FunctionalMoleculeKind.HydrolyticCleaver);
+        if (abHc > 0)
+        {
+            var inputs = MoleculePool.Empty
+                .WithCount(FunctionalMoleculeKind.AmphiphilicBarrier, 1)
+                .WithCount(FunctionalMoleculeKind.HydrolyticCleaver, 1);
+            var outputs = MoleculePool.Empty
+                .WithCount(FunctionalMoleculeKind.DamagedMolecule, 1)
+                .WithCount(FunctionalMoleculeKind.HydrolyticCleaver, 1);
+
+            double strength = abHc * GetPairStrength(FunctionalMoleculeKind.AmphiphilicBarrier, FunctionalMoleculeKind.HydrolyticCleaver);
+            double loss = ComputeDissipationLoss(0.18, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
+            double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
+            double rate = SmoothRate(0.15, (abHc * 0.038) + (strength * 0.022), 0.82);
+            double threshold = ComputeActivationThreshold(0.46, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower * 0.7);
+            AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
+        }
+
+        // 4b. Hydrolytic discharge of energy carrier: EC + HC -> SEC + HC
+        int ecHc = GetPairCount(FunctionalMoleculeKind.EnergyCarrier, FunctionalMoleculeKind.HydrolyticCleaver);
+        if (ecHc > 0)
+        {
+            var inputs = MoleculePool.Empty
+                .WithCount(FunctionalMoleculeKind.EnergyCarrier, 1)
+                .WithCount(FunctionalMoleculeKind.HydrolyticCleaver, 1);
+            var outputs = MoleculePool.Empty
+                .WithCount(FunctionalMoleculeKind.SpentEnergyCarrier, 1)
+                .WithCount(FunctionalMoleculeKind.HydrolyticCleaver, 1);
+
+            double strength = ecHc * GetPairStrength(FunctionalMoleculeKind.EnergyCarrier, FunctionalMoleculeKind.HydrolyticCleaver);
+            double loss = ComputeDissipationLoss(0.20, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
+            double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
+            double rate = SmoothRate(0.16, (ecHc * 0.04) + (strength * 0.025), 0.85);
+            double threshold = ComputeActivationThreshold(0.42, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower * 0.6);
+            AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
+        }
+
+        // 5. Membrane-coupled redox priming: TC + AL -> RM + TC
+        int tcAl = GetPairCount(FunctionalMoleculeKind.TransmembraneCarrier, FunctionalMoleculeKind.AllostericLigand);
+        if (tcAl > 0)
         {
             var inputs = MoleculePool.Empty
                 .WithCount(FunctionalMoleculeKind.TransmembraneCarrier, 1)
@@ -555,15 +599,17 @@ internal static class MacromoleculeTopologyAnalyzer
                 .WithCount(FunctionalMoleculeKind.RedoxMediator, 1)
                 .WithCount(FunctionalMoleculeKind.TransmembraneCarrier, 1);
 
+            double strength = tcAl * GetPairStrength(FunctionalMoleculeKind.TransmembraneCarrier, FunctionalMoleculeKind.AllostericLigand);
             double loss = ComputeDissipationLoss(0.15, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
             double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
-            double rate = SmoothRate(0.14, (topology.TransportBridgeCount * 0.032) + (topology.RegulatoryGateStrength * 0.02), 0.78);
+            double rate = SmoothRate(0.14, (tcAl * 0.032) + (strength * 0.02), 0.78);
             double threshold = ComputeActivationThreshold(0.55, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
             AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
         }
 
         // 6. Allosterically gated structural conversion: TM + AL -> AB + AL
-        if (topology.RegulatoryGateCount > 0)
+        int tmAl = GetPairCount(FunctionalMoleculeKind.TemplateMonomer, FunctionalMoleculeKind.AllostericLigand);
+        if (tmAl > 0)
         {
             var inputs = MoleculePool.Empty
                 .WithCount(FunctionalMoleculeKind.TemplateMonomer, 1)
@@ -572,15 +618,17 @@ internal static class MacromoleculeTopologyAnalyzer
                 .WithCount(FunctionalMoleculeKind.AmphiphilicBarrier, 1)
                 .WithCount(FunctionalMoleculeKind.AllostericLigand, 1);
 
+            double strength = tmAl * GetPairStrength(FunctionalMoleculeKind.TemplateMonomer, FunctionalMoleculeKind.AllostericLigand);
             double loss = ComputeDissipationLoss(0.14, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
             double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
-            double rate = SmoothRate(0.12, (topology.RegulatoryGateCount * 0.028) + (topology.RegulatoryGateStrength * 0.02), 0.72);
+            double rate = SmoothRate(0.12, (tmAl * 0.028) + (strength * 0.02), 0.72);
             double threshold = ComputeActivationThreshold(0.50, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
             AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
         }
 
         // 7. Salvage cleavage of template monomer: TM + HC -> DM + HC
-        if (topology.CleavageStressCount > 0 && cost.TemplateMonomer > 0)
+        int tmHc = GetPairCount(FunctionalMoleculeKind.TemplateMonomer, FunctionalMoleculeKind.HydrolyticCleaver);
+        if (tmHc > 0)
         {
             var inputs = MoleculePool.Empty
                 .WithCount(FunctionalMoleculeKind.TemplateMonomer, 1)
@@ -589,14 +637,15 @@ internal static class MacromoleculeTopologyAnalyzer
                 .WithCount(FunctionalMoleculeKind.DamagedMolecule, 1)
                 .WithCount(FunctionalMoleculeKind.HydrolyticCleaver, 1);
 
+            double strength = tmHc * GetPairStrength(FunctionalMoleculeKind.TemplateMonomer, FunctionalMoleculeKind.HydrolyticCleaver);
             double loss = ComputeDissipationLoss(0.15, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower);
             double delta = ComputeConservedEnergyDelta(inputs, outputs, loss);
-            double rate = SmoothRate(0.13, topology.CleavageStressCount * 0.03, 0.75);
+            double rate = SmoothRate(0.13, (tmHc * 0.03) + (strength * 0.02), 0.75);
             double threshold = ComputeActivationThreshold(0.48, topology.ActiveSiteCount, topology.RegulatoryGateCount, actLower * 0.6);
             AddConservedReaction(reactions, inputs, outputs, delta, rate, threshold);
         }
 
-        // No fallback unimolecular isomerization: matrices without qualifying coupling bonds return [].
+        // No fallback unimolecular isomerization: single-species or uncoupled matrices return [].
         return reactions.AsReadOnly();
     }
 
@@ -607,8 +656,7 @@ internal static class MacromoleculeTopologyAnalyzer
         double AlGateBonus,
         double HcDestructionBonus) AnalyzeTransmembraneGating(
         MacromoleculeMatrix matrix,
-        MoleculePool cost,
-        double basePermeability)
+        MoleculePool cost)
     {
         if (cost.TransmembraneCarrier <= 0)
         {
@@ -616,18 +664,13 @@ internal static class MacromoleculeTopologyAnalyzer
         }
 
         var gate = new double[MoleculeBiochemistryTable.CategoryCount];
-        double baseline = Math.Clamp(basePermeability * 0.60, 0.10, 0.75);
-        for (int i = 0; i < gate.Length; i++)
-        {
-            gate[i] = baseline;
-        }
-
         bool hasActiveTransportDrive = false;
         double alGateBonus = 0.0;
         double hcDestructionBonus = 0.0;
 
         int rows = matrix.Rows;
         int cols = matrix.Columns;
+        var visitedNeighbor = new bool[rows * cols];
 
         for (int r = 0; r < rows; r++)
         {
@@ -652,7 +695,21 @@ internal static class MacromoleculeTopologyAnalyzer
                 return;
             }
 
-            var adjustment = MoleculeBiochemistryTable.GetGateAdjustment(matrix.GetCell(nr, nc));
+            int idx = (nr * cols) + nc;
+            if (visitedNeighbor[idx])
+            {
+                return;
+            }
+
+            var neighbor = matrix.GetCell(nr, nc);
+            if (neighbor == FunctionalMoleculeKind.None)
+            {
+                return;
+            }
+
+            visitedNeighbor[idx] = true;
+
+            var adjustment = MoleculeBiochemistryTable.GetGateAdjustment(neighbor);
             if (adjustment.EnablesActiveTransportDrive)
             {
                 hasActiveTransportDrive = true;
@@ -665,11 +722,16 @@ internal static class MacromoleculeTopologyAnalyzer
 
         for (int i = 0; i < gate.Length; i++)
         {
-            gate[i] = Math.Clamp(gate[i], 0.02, 1.0);
+            gate[i] = Math.Clamp(gate[i], 0.0, 1.0);
         }
 
         return (true, hasActiveTransportDrive, gate, alGateBonus, hcDestructionBonus);
     }
+
+    private static bool IsCarrierInterface(FunctionalMoleculeDef def) =>
+        def.Polarity <= 0.0 &&
+        def.BondValence >= MaxBondValence &&
+        (1.0 - Math.Abs(def.Polarity)) > InterfacePolarityMargin;
 
     private static double ComputeConservedEnergyDelta(MoleculePool inputs, MoleculePool outputs, double dissipationLoss)
     {

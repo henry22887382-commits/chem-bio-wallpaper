@@ -307,75 +307,70 @@ internal static class MoleculeBiochemistryTable
         return table;
     }
 
+    // Unified physicochemical scaling constants for transmembrane gate adjustments.
+    // Applied uniformly across all 10 molecule categories using existing table properties.
+    private const double GateSealScale = 0.25;
+    private const double GateSelectivityScale = 0.25;
+    private const double GateCouplingScale = 0.18;
+
     private static GateNeighborAdjustment[] BuildGateAdjustmentsArray()
     {
         var arr = new GateNeighborAdjustment[CategoryCount + 1];
-        for (int i = 0; i < arr.Length; i++)
+        arr[0] = GateNeighborAdjustment.None;
+
+        // Derive every neighbor molecule's gating adjustment uniformly from MoleculeBiochemistryTable
+        // definitions (Polarity, DegradationSensitivity) and pairwise Interactions (BondAffinity,
+        // CouplingMode, CouplingStrength).
+        for (int n = 1; n <= CategoryCount; n++)
         {
-            arr[i] = GateNeighborAdjustment.None;
+            var neighborKind = (FunctionalMoleculeKind)n;
+            var neighborDef = DefinitionsByIndex[n];
+            var tcInteraction = Interactions[(int)FunctionalMoleculeKind.TransmembraneCarrier, n];
+
+            // Hydrophobic structural-seal neighbors reduce passive leakage across all categories.
+            double globalDelta = tcInteraction.CouplingMode == CouplingMode.StructuralSeal
+                ? -Math.Max(0.0, -neighborDef.Polarity) * tcInteraction.CouplingStrength * GateSealScale
+                : 0.0;
+
+            // Only direct EC adjacency enables active transport drive.
+            bool enablesActiveDrive = neighborKind == FunctionalMoleculeKind.EnergyCarrier;
+
+            // Regulatory-gate and cleavage-stress coupling drive AL sensitivity and HC lysis bonuses.
+            double alSensitivityDelta = tcInteraction.CouplingMode == CouplingMode.RegulatoryGate
+                ? tcInteraction.CouplingStrength * GateCouplingScale
+                : 0.0;
+            double hcDestructionDelta = tcInteraction.CouplingMode == CouplingMode.CleavageStress
+                ? tcInteraction.CouplingStrength * GateCouplingScale
+                : 0.0;
+
+            var categoryDeltas = new (FunctionalMoleculeKind Kind, double Delta)[CategoryCount];
+            for (int t = 1; t <= CategoryCount; t++)
+            {
+                var targetKind = (FunctionalMoleculeKind)t;
+                var targetDef = DefinitionsByIndex[t];
+                var pair = Interactions[n, t];
+
+                // Polarity spans [-1, 1] (total width 2.0); closer polarity yields stronger passage compatibility.
+                double polarityCompat = 1.0 - Math.Min(1.0, Math.Abs(neighborDef.Polarity - targetDef.Polarity) * 0.5);
+                double couplingWeight = 0.5 + (0.5 * tcInteraction.CouplingStrength);
+                double selectivePassage = pair.BondAffinity * polarityCompat * couplingWeight;
+
+                // Cleavage-stress neighbors introduce non-selective leakage scaled by target lability.
+                double cleavageLeak = tcInteraction.CouplingMode == CouplingMode.CleavageStress
+                    ? tcInteraction.CouplingStrength * targetDef.DegradationSensitivity
+                    : 0.0;
+
+                double delta = GateSelectivityScale * (selectivePassage + cleavageLeak);
+                categoryDeltas[t - 1] = (targetKind, delta);
+            }
+
+            arr[n] = new GateNeighborAdjustment(
+                GlobalPermeabilityDelta: globalDelta,
+                EnablesActiveTransportDrive: enablesActiveDrive,
+                AlGateSensitivityDelta: alSensitivityDelta,
+                HcDestructionDelta: hcDestructionDelta,
+                CategoryDeltas: categoryDeltas);
         }
-
-        // AB: seals passive leakage across all categories.
-        arr[(int)FunctionalMoleculeKind.AmphiphilicBarrier] = new GateNeighborAdjustment(
-            GlobalPermeabilityDelta: -0.06,
-            EnablesActiveTransportDrive: false,
-            AlGateSensitivityDelta: 0.0,
-            HcDestructionDelta: 0.0,
-            CategoryDeltas: null);
-
-        // EC: enables active transport drive (EC -> SEC powered efflux/uptake).
-        arr[(int)FunctionalMoleculeKind.EnergyCarrier] = new GateNeighborAdjustment(
-            GlobalPermeabilityDelta: 0.0,
-            EnablesActiveTransportDrive: true,
-            AlGateSensitivityDelta: 0.0,
-            HcDestructionDelta: 0.0,
-            CategoryDeltas:
-            [
-                (FunctionalMoleculeKind.EnergyCarrier, 0.06),
-                (FunctionalMoleculeKind.DamagedMolecule, 0.08),
-                (FunctionalMoleculeKind.SpentEnergyCarrier, 0.08)
-            ]);
-
-        // RM: boosts permeability for EC, RM, and SEC.
-        arr[(int)FunctionalMoleculeKind.RedoxMediator] = new GateNeighborAdjustment(
-            GlobalPermeabilityDelta: 0.0,
-            EnablesActiveTransportDrive: false,
-            AlGateSensitivityDelta: 0.0,
-            HcDestructionDelta: 0.0,
-            CategoryDeltas:
-            [
-                (FunctionalMoleculeKind.EnergyCarrier, 0.14),
-                (FunctionalMoleculeKind.RedoxMediator, 0.14),
-                (FunctionalMoleculeKind.SpentEnergyCarrier, 0.14)
-            ]);
-
-        // TM: boosts permeability for TM and CR.
-        arr[(int)FunctionalMoleculeKind.TemplateMonomer] = new GateNeighborAdjustment(
-            GlobalPermeabilityDelta: 0.0,
-            EnablesActiveTransportDrive: false,
-            AlGateSensitivityDelta: 0.0,
-            HcDestructionDelta: 0.0,
-            CategoryDeltas:
-            [
-                (FunctionalMoleculeKind.TemplateMonomer, 0.14),
-                (FunctionalMoleculeKind.CatalyticResidue, 0.12)
-            ]);
-
-        // AL: increases osmotic-pressure gated switching sensitivity.
-        arr[(int)FunctionalMoleculeKind.AllostericLigand] = new GateNeighborAdjustment(
-            GlobalPermeabilityDelta: 0.0,
-            EnablesActiveTransportDrive: false,
-            AlGateSensitivityDelta: 0.12,
-            HcDestructionDelta: 0.0,
-            CategoryDeltas: null);
-
-        // HC: increases cleavage-on-transit factor.
-        arr[(int)FunctionalMoleculeKind.HydrolyticCleaver] = new GateNeighborAdjustment(
-            GlobalPermeabilityDelta: 0.0,
-            EnablesActiveTransportDrive: false,
-            AlGateSensitivityDelta: 0.0,
-            HcDestructionDelta: 0.14,
-            CategoryDeltas: null);
 
         return arr;
     }
@@ -383,8 +378,6 @@ internal static class MoleculeBiochemistryTable
 
 internal readonly struct GateNeighborAdjustment
 {
-    private const double MinGatePermeability = 0.02;
-
     public static readonly GateNeighborAdjustment None = new(0.0, false, 0.0, 0.0, null);
 
     private readonly double _globalPermeabilityDelta;
@@ -414,7 +407,7 @@ internal readonly struct GateNeighborAdjustment
         {
             for (int i = 0; i < gate.Length; i++)
             {
-                gate[i] = Math.Max(MinGatePermeability, gate[i] + _globalPermeabilityDelta);
+                gate[i] += _globalPermeabilityDelta;
             }
         }
 
