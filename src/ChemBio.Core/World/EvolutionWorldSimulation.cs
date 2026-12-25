@@ -7,9 +7,9 @@ namespace ChemBio.Core.World;
 /// <summary>
 /// 3-tier open-chemostat 2D spatial world simulation:
 ///   Cell (OrganismState) -> Macromolecules (List&lt;MacromoleculeMatrix&gt;) -> MoleculePool (10 kinds: 1..8 + DM + SEC).
-/// Features strict molecule conservation (Diff == 0), physical AB membrane wear splitting DM 1/2 inside / 1/2 outside,
-/// DM/SEC osmotic pressure, TC-gated permeability, TC+EC active waste efflux powered by EC -> SEC,
-/// EC efficiency/error modulation on catalysis and replication, and zero reliance on Organs during simulation.
+/// Features strict molecule conservation (Diff == 0), a self-assembling AB membrane that wears with its size,
+/// osmotic pressure, one permeability rule for every cell, TC+EC active transport powered by EC -> SEC,
+/// macromolecules copied during life and halved at division, and zero reliance on Organs during simulation.
 /// </summary>
 [TreeModule(Priority = 10)]
 public sealed class EvolutionWorldSimulation : IWorldSimulation
@@ -74,6 +74,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
     {
         public readonly double[] GatePermeability = new double[WorldBiochemistryHelper.TotalMoleculeKindCount];
         public bool HasMembraneRole;
+        public int GateCarrierCount;
         public int TransmembraneCarrierCount;
         public bool HasActiveTransportDrive;
         public double ActiveTransportEcEfficiency;
@@ -86,13 +87,11 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         public double HcDestructionFactor;
         public double AlGateSensitivity;
         public double Containment;
-        public double SelectiveExchange;
         public double EnergyHarvestDrive;
         public double ReplicationThroughput;
         public double MotilityDrive;
         public double ExternalHydrolysis;
         public double MeanStability;
-        public double MembranePermeability;
     }
 
     private SimulationParameters _parameters = new();
@@ -1143,21 +1142,22 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
             int cellIdx = GetCellIndex(org.GridX, org.GridY);
             var metrics = ComputeCellMetrics(org);
 
-            // 1. Organisms in the same cell share the same resource (no SpeciesId comparison).
-            int sameCellCount = CountAliveInCell(cellIdx, deadFlags);
-
-            // 2. Transmembrane exchange: passive Fick (1..10), TC GatePermeability[10], active uptake (1..8),
-            //    and TC+EC active waste efflux of DM/SEC (clearing osmotic pressure).
+            // 1. Transmembrane exchange: passive Fick, leaking macromolecules, TC+EC active uptake and efflux, osmotic pressure.
+            int macrosBefore = org.Macromolecules.Count;
             ApplyMembraneExchange(org, ref _cells[cellIdx], metrics, out double osmoticPressure);
+            if (org.Macromolecules.Count != macrosBefore)
+            {
+                metrics = ComputeCellMetrics(org);
+            }
 
-            // 3. Environmental free energy capture.
-            HarvestEnvironmentalEnergy(org, ref _cells[cellIdx], metrics, reactionEase, sameCellCount);
+            // 2. Recharging SEC by burning a molecule from outside.
+            HarvestEnvironmentalEnergy(org, ref _cells[cellIdx], metrics, reactionEase);
 
-            // 4. Direct macromolecule catalysis (HasCatalyticRole == true, scaled by 1 + EcEfficiencyBonus).
+            // 3. Direct macromolecule catalysis (HasCatalyticRole == true, scaled by 1 + EcEfficiencyBonus).
             //    Never spontaneously degrades structural EC inside macromolecules!
             ExecuteMacromoleculeReactions(org, ref _cells[cellIdx], metrics, reactionEase);
 
-            // 5. HC destruction check against AB protection (may cleave free EC -> SEC or disassemble macro -> DM).
+            // 4. HC destruction check against AB protection (may cleave free EC -> SEC or disassemble macro -> DM).
             ApplyHcDestruction(org, metrics);
 
             // Bonds of exposed molecules give way with time; the macromolecule then comes apart whole.
@@ -1166,7 +1166,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
                 metrics = ComputeCellMetrics(org);
             }
 
-            // 6. Physical basal maintenance (EC -> SEC) & physical membrane AB wear (1/2 DM inside, 1/2 DM outside) + real AB repair.
+            // 5. Basal maintenance (EC -> SEC), membrane wear and membrane self-assembly.
             double macroMolCount = WorldBiochemistryHelper.ComputeMacromoleculeMoleculeCount(org.Macromolecules);
             double rawDisturbance = disturbance * _parameters.DisturbanceSensitivity;
             double abAttenuation = 1.0 / (1.0 + Math.Max(0.0, metrics.AbProtectionFactor));
@@ -1180,41 +1180,35 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
                 org.InternalPool = org.InternalPool.AddCount(FunctionalMoleculeKind.SpentEnergyCarrier, basalEcCycles);
             }
 
-            // Wear = MembraneWearRate * e^(stress - E * B) * AB protection: E is the AB-AB bond strength and
-            // B = M / (M + N) now, so a thin membrane holds its molecules less and calm water still wears it.
-            // Lost AB -> 1/2 DM in, 1/2 DM out.
+            // Every membrane molecule comes off with the same chance 1 - e^(-r), so the loss grows with the membrane:
+            // r = MembraneWearRate * e^(load - E * B) * AB protection, E being the AB-AB bond strength and B = M / (M + N).
+            // The osmotic push of the inside is carried by the M membrane molecules alone.
+            double membrane = org.MembraneBarrierCount;
             double membraneBond = _parameters.BondScale * _chemistry.GetInteraction(
                 FunctionalMoleculeKind.AmphiphilicBarrier, FunctionalMoleculeKind.AmphiphilicBarrier).BondAffinity;
-            double expectedAbLoss = _parameters.MembraneWearRate > 0.0
-                ? _parameters.MembraneWearRate
-                    * Math.Exp(rawDisturbance + osmoticPressure - (membraneBond * WorldBiochemistryHelper.ComputeBoundaryIntegrity(org)))
-                    * abAttenuation
-                : 0.0;
-            int abLoss = expectedAbLoss > 0.0
-                ? _rng.StochasticRound(Math.Min(expectedAbLoss, org.MembraneBarrierCount))
-                : 0;
+            double load = rawDisturbance + (osmoticPressure * (membrane + macroMolCount) / Math.Max(1.0, membrane));
+            double wear = _parameters.MembraneWearRate
+                * Math.Exp(load - (membraneBond * WorldBiochemistryHelper.ComputeBoundaryIntegrity(org)))
+                * abAttenuation;
+            int abLoss = _rng.StochasticRound(membrane * (1.0 - Math.Exp(-wear)));
             MembraneWearLossCount += abLoss;
-            ApplyMembraneBarrierLoss(org, ref _cells[cellIdx], abLoss);
+            ShedMembrane(org, ref _cells[cellIdx], abLoss);
 
-            // Real AB membrane repair from InternalPool.AmphiphilicBarrier, powered strictly by physical EC -> SEC (no free repair).
-            int repairCycles = Math.Min(org.InternalPool.EnergyCarrier, org.InternalPool.AmphiphilicBarrier);
-            if (repairCycles > 0)
-            {
-                org.InternalPool = org.InternalPool.AddCount(FunctionalMoleculeKind.EnergyCarrier, -repairCycles);
-                org.InternalPool = org.InternalPool.AddCount(FunctionalMoleculeKind.SpentEnergyCarrier, repairCycles);
-                org.InternalPool = org.InternalPool.AddCount(FunctionalMoleculeKind.AmphiphilicBarrier, -repairCycles);
-                org.MembraneBarrierCount += repairCycles;
-            }
+            // Self-assembly: a free AB has to meet the membrane (B) at a place that is still open (1 - B); it costs no carrier.
+            double covered = WorldBiochemistryHelper.ComputeBoundaryIntegrity(org);
+            int settled = _rng.StochasticRound(org.InternalPool.AmphiphilicBarrier * (1.0 - covered) * covered);
+            org.InternalPool = org.InternalPool.AddCount(FunctionalMoleculeKind.AmphiphilicBarrier, -settled);
+            org.MembraneBarrierCount += settled;
 
             org.BoundaryIntegrity = WorldBiochemistryHelper.ComputeBoundaryIntegrity(org);
 
-            // 7. Continuous receptor-mediated hydrolytic cleavage (no binary deadzone, no SpeciesId, no free energy).
+            // 6. Continuous receptor-mediated hydrolytic cleavage (no binary deadzone, no SpeciesId, no free energy).
             if (org.BoundaryIntegrity > 0.0 && metrics.ExternalHydrolysis > 0.0)
             {
                 PerformInterSpeciesCleavage(org, idx, deadFlags, metrics);
             }
 
-            // 8. Lysis check: physical AB membrane exhausted, or all macromolecules disassembled.
+            // 7. Lysis check: physical AB membrane exhausted, or all macromolecules disassembled.
             if (org.Macromolecules.Count == 0 || org.MembraneBarrierCount <= 0)
             {
                 string lysisReason = org.Macromolecules.Count == 0
@@ -1227,11 +1221,11 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
                 continue;
             }
 
-            // 9. Chemotactic move with shuffled cardinal directions (zero left bias).
+            // 8. Chemotactic move with shuffled cardinal directions (zero left bias).
             PerformChemotacticMove(org, idx, deadFlags, metrics, dirOrder);
 
-            // 10. Division driven by HasReplicationRole (TM) + EcEfficiencyBonus / EcErrorRateBonus.
-            TryDivide(org, deadFlags, newborns, metrics, dirOrder);
+            // 9. Division, or else copying a macromolecule; both need HasReplicationRole.
+            DivideOrCopy(org, newborns, metrics, dirOrder);
 
             // Read-only physical energy projection for UI / snapshot compatibility.
             org.EnergyReserve = ComputePhysicalEnergyProjection(org);
@@ -1251,33 +1245,43 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         }
     }
 
-    private void ApplyMembraneBarrierLoss(OrganismState org, ref CellState cell, int requestedLoss)
+    // Lost membrane AB, worn off or cut off, goes inside or outside with equal chance;
+    // each one is damaged only as often as AB is fragile, the same rule as in a dismantled macromolecule.
+    private void ShedMembrane(OrganismState org, ref CellState cell, int count)
     {
-        if (requestedLoss <= 0 || org.MembraneBarrierCount <= 0)
+        double sensitivity = _chemistry.MoleculeDefinitions[FunctionalMoleculeKind.AmphiphilicBarrier].DegradationSensitivity;
+        count = Math.Min(count, org.MembraneBarrierCount);
+        org.MembraneBarrierCount -= count;
+        for (int i = 0; i < count; i++)
         {
-            return;
+            var kind = _rng.NextDouble() < sensitivity
+                ? FunctionalMoleculeKind.DamagedMolecule
+                : FunctionalMoleculeKind.AmphiphilicBarrier;
+            if (_rng.NextDouble() < 0.5)
+            {
+                org.InternalPool = org.InternalPool.AddCount(kind, 1);
+            }
+            else
+            {
+                cell.FreeMolecules = cell.FreeMolecules.AddCount(kind, 1);
+            }
         }
+    }
 
-        int loss = Math.Min(requestedLoss, org.MembraneBarrierCount);
-        org.MembraneBarrierCount -= loss;
-
-        // Strictly 1/2 DM into InternalPool, 1/2 DM into cell.FreeMolecules (odd remainder unbiased).
-        int inCount = loss / 2;
-        int outCount = loss / 2;
-        if ((loss & 1) == 1)
+    // Passive rate of every kind, one rule for all cells: wall + (1 - wall) * t * gate(kind), wall = e^(-G * m * (1 - aff(AB, kind))),
+    // m and t being the shares of membrane AB and of gate-forming TC among all molecules of the cell. A gate only ever lets more through.
+    private void FillPermeability(OrganismState org, CellMetrics metrics, Span<double> rates)
+    {
+        double all = Math.Max(1.0, org.MembraneBarrierCount + org.InternalPool.TotalCount
+            + WorldBiochemistryHelper.ComputeMacromoleculeMoleculeCount(org.Macromolecules));
+        double membraneShare = org.MembraneBarrierCount / all;
+        double gateShare = metrics.GateCarrierCount / all;
+        for (int k = 1; k <= WorldBiochemistryHelper.TotalMoleculeKindCount; k++)
         {
-            if (_rng.NextDouble() < 0.5) inCount++;
-            else outCount++;
-        }
-
-        if (inCount > 0)
-        {
-            org.InternalPool = org.InternalPool.AddCount(FunctionalMoleculeKind.DamagedMolecule, inCount);
-        }
-
-        if (outCount > 0)
-        {
-            cell.FreeMolecules = cell.FreeMolecules.AddCount(FunctionalMoleculeKind.DamagedMolecule, outCount);
+            double affinity = _chemistry.GetInteraction(
+                FunctionalMoleculeKind.AmphiphilicBarrier, (FunctionalMoleculeKind)k).BondAffinity;
+            double wall = Math.Exp(-_parameters.MembraneBarrierHeight * membraneShare * (1.0 - affinity));
+            rates[k - 1] = Math.Clamp(wall + ((1.0 - wall) * gateShare * metrics.GatePermeability[k - 1]), 0.0, 1.0);
         }
     }
 
@@ -1287,7 +1291,6 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         CellMetrics metrics,
         out double osmoticPressure)
     {
-        double containment = Math.Max(0.0, metrics.Containment);
         int activeBudget = (metrics.HasMembraneRole && metrics.HasActiveTransportDrive && metrics.TransmembraneCarrierCount > 0)
             ? (int)Math.Round(metrics.TransmembraneCarrierCount * (1.0 + Math.Max(0.0, metrics.ActiveTransportEcEfficiency)))
             : 0;
@@ -1296,42 +1299,13 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         var free = cell.FreeMolecules;
         var internalPool = org.InternalPool;
 
-        // Without a membrane role the passive rate is k = h * min(U, 1) + (1 - h) * e^(-G * (1 - aff(AB, kind))),
-        // h = e^(-M / N) being the bare share: M membrane molecules over the N molecules they enclose, as they are now.
-        Span<double> barrierRates = stackalloc double[WorldBiochemistryHelper.TotalMoleculeKindCount];
-        if (!metrics.HasMembraneRole)
-        {
-            int enclosed = internalPool.TotalCount + WorldBiochemistryHelper.ComputeMacromoleculeMoleculeCount(org.Macromolecules);
-            double bare = org.MembraneBarrierCount <= 0
-                ? 1.0
-                : (enclosed <= 0 ? 0.0 : Math.Exp(-org.MembraneBarrierCount / (double)enclosed));
-            double open = bare * Math.Min(_parameters.UnsealedMembranePermeability, 1.0);
-            for (int k = 1; k <= WorldBiochemistryHelper.TotalMoleculeKindCount; k++)
-            {
-                double affinity = _chemistry.GetInteraction(
-                    FunctionalMoleculeKind.AmphiphilicBarrier, (FunctionalMoleculeKind)k).BondAffinity;
-                barrierRates[k - 1] = Math.Clamp(
-                    open + ((1.0 - bare) * Math.Exp(-_parameters.MembraneBarrierHeight * (1.0 - affinity))),
-                    0.0,
-                    1.0);
-            }
-        }
+        Span<double> permeability = stackalloc double[WorldBiochemistryHelper.TotalMoleculeKindCount];
+        FillPermeability(org, metrics, permeability);
 
         // Symmetric passive Fick diffusion across ALL 10 molecule kinds (no bias, no deadzone, no anti-leak lock).
         for (int k = 1; k <= WorldBiochemistryHelper.TotalMoleculeKindCount; k++)
         {
             var kind = (FunctionalMoleculeKind)k;
-            double passiveRate;
-            if (metrics.HasMembraneRole)
-            {
-                double gatePerm = Math.Clamp(metrics.GatePermeability[k - 1], 0.0, 1.0);
-                passiveRate = Math.Clamp(gatePerm / (1.0 + containment), 0.0, 1.0);
-            }
-            else
-            {
-                passiveRate = barrierRates[k - 1];
-            }
-
             int cExt = free.GetCount(kind);
             int cInt = internalPool.GetCount(kind);
             double grad = cExt - cInt;
@@ -1343,7 +1317,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
                 {
                     int absGrad = (int)Math.Abs(grad);
                     int maxMove = Math.Min(avail, absGrad == 1 ? 1 : absGrad / 2);
-                    int flux = Math.Min(maxMove, _rng.StochasticRound(absGrad * passiveRate * PassiveFluxScale));
+                    int flux = Math.Min(maxMove, _rng.StochasticRound(absGrad * permeability[k - 1] * PassiveFluxScale));
                     if (flux > 0)
                     {
                         if (grad > 0.0)
@@ -1360,6 +1334,8 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
                 }
             }
         }
+
+        LeakMacromolecules(org, permeability, ref free);
 
         // Active transport (TC+EC): strictly driven by GatePermeability[0..9] x source concentration and real EC -> SEC.
         double transportCostScale = Math.Max(0.0, _parameters.ActiveTransportCostScale);
@@ -1510,7 +1486,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
                 var extruded = PickExtractableMolecule(internalPool);
                 // Pressure still has to get the molecule through the membrane.
                 if (extruded != FunctionalMoleculeKind.None &&
-                    (metrics.HasMembraneRole || _rng.NextDouble() < barrierRates[(int)extruded - 1]))
+                    _rng.NextDouble() < permeability[(int)extruded - 1])
                 {
                     internalPool = internalPool.AddCount(extruded, -1);
                     free = free.AddCount(extruded, 1);
@@ -1520,6 +1496,35 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
 
         cell.FreeMolecules = free;
         org.InternalPool = internalPool;
+    }
+
+    // A macromolecule crosses only when every molecule in it crosses, so their passive rates multiply.
+    // Outside it is loose molecules, the same as after lysis.
+    private void LeakMacromolecules(OrganismState org, ReadOnlySpan<double> permeability, ref MoleculePool free)
+    {
+        int before = org.Macromolecules.Count;
+        for (int m = before - 1; m >= 0; m--)
+        {
+            double chance = PassiveFluxScale;
+            foreach (var kind in org.Macromolecules[m].Cells)
+            {
+                if (kind != FunctionalMoleculeKind.None)
+                {
+                    chance *= permeability[(int)kind - 1];
+                }
+            }
+
+            if (_rng.NextDouble() < chance)
+            {
+                free += org.Macromolecules[m].GetMoleculeCost();
+                org.Macromolecules.RemoveAt(m);
+            }
+        }
+
+        if (org.Macromolecules.Count != before)
+        {
+            WorldBiochemistryHelper.ReevaluateOrganismChemistry(org, _chemistry);
+        }
     }
 
     private FunctionalMoleculeKind PickWeightedKind(ReadOnlySpan<double> weights, double totalWeight)
@@ -1569,26 +1574,113 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         OrganismState org,
         ref CellState cell,
         CellMetrics metrics,
-        double reactionEase,
-        int sameCellCount)
+        double reactionEase)
     {
-        // Environmental free energy cannot appear out of thin air: it couples to real SEC -> EC recharging
-        // driven by ambient reactionEase, free energy density, and catalytic/redox capacity.
+        // Energy cannot appear out of thin air: recharging SEC -> EC burns a molecule from outside, and it is driven
+        // by reactionEase, the energy left to burn there, and catalytic/redox capacity.
         if (org.InternalPool.SpentEnergyCarrier <= 0 || metrics.EnergyHarvestDrive <= 0.0)
         {
             return;
         }
 
-        double cellEnergy = WorldBiochemistryHelper.ComputeCellEnergyDensity(cell.FreeMolecules, _chemistry);
-        double densityTerm = cellEnergy / (1.0 + cellEnergy);
-        double drive = (_parameters.EnvironmentalChargeRate * reactionEase * metrics.EnergyHarvestDrive * densityTerm * (1.0 + metrics.MeanStability)) / Math.Max(1, sameCellCount);
-        double chargeProb = drive / (1.0 + drive);
-
-        if (_rng.NextDouble() < chargeProb)
+        Span<double> usable = stackalloc double[WorldBiochemistryHelper.TotalMoleculeKindCount];
+        double drive = _parameters.EnvironmentalChargeRate * reactionEase * metrics.EnergyHarvestDrive
+            * FillUsableEnergy(cell.FreeMolecules, usable) * (1.0 + metrics.MeanStability);
+        if (drive > 0.0 && _rng.NextDouble() < drive / (1.0 + drive) && BurnOutside(ref cell))
         {
             org.InternalPool = org.InternalPool.AddCount(FunctionalMoleculeKind.SpentEnergyCarrier, -1);
             org.InternalPool = org.InternalPool.AddCount(FunctionalMoleculeKind.EnergyCarrier, 1);
         }
+    }
+
+    // Energy each kind of a pool can still give by going down to DM, the lowest state; returns the sum.
+    private double FillUsableEnergy(MoleculePool pool, Span<double> usable)
+    {
+        var defs = _chemistry.MoleculeDefinitions;
+        double floor = defs[FunctionalMoleculeKind.DamagedMolecule].BaseEnergyContent;
+        double total = 0.0;
+        for (int k = 1; k <= WorldBiochemistryHelper.TotalMoleculeKindCount; k++)
+        {
+            var kind = (FunctionalMoleculeKind)k;
+            usable[k - 1] = pool.GetCount(kind) * Math.Max(0.0, defs[kind].BaseEnergyContent - floor);
+            total += usable[k - 1];
+        }
+
+        return total;
+    }
+
+    // Burns one outside molecule, drawn by the energy it holds, into any kind of lower energy E, drawn by e^(-E).
+    // One SEC is recharged as often as the released energy covers the EC - SEC difference.
+    private bool BurnOutside(ref CellState cell)
+    {
+        Span<double> usable = stackalloc double[WorldBiochemistryHelper.TotalMoleculeKindCount];
+        double total = FillUsableEnergy(cell.FreeMolecules, usable);
+        var burned = PickWeightedKind(usable, total);
+        if (burned == FunctionalMoleculeKind.None)
+        {
+            return false;
+        }
+
+        var defs = _chemistry.MoleculeDefinitions;
+        Span<double> lower = stackalloc double[WorldBiochemistryHelper.TotalMoleculeKindCount];
+        double lowerTotal = 0.0;
+        for (int k = 1; k <= WorldBiochemistryHelper.TotalMoleculeKindCount; k++)
+        {
+            double energy = defs[(FunctionalMoleculeKind)k].BaseEnergyContent;
+            lower[k - 1] = energy < defs[burned].BaseEnergyContent ? Math.Exp(-energy) : 0.0;
+            lowerTotal += lower[k - 1];
+        }
+
+        var product = PickWeightedKind(lower, lowerTotal);
+        cell.FreeMolecules = cell.FreeMolecules.AddCount(burned, -1).AddCount(product, 1);
+        double released = defs[burned].BaseEnergyContent - defs[product].BaseEnergyContent;
+        double needed = defs[FunctionalMoleculeKind.EnergyCarrier].BaseEnergyContent
+            - defs[FunctionalMoleculeKind.SpentEnergyCarrier].BaseEnergyContent;
+        return _rng.NextDouble() < released / needed;
+    }
+
+    // Mass action: 1 - Q * e^(dE), Q = products / reactants in the pool and dE the energy climbed.
+    // A reaction slows down as its products pile up and stops at balance; with none of a product yet it runs freely.
+    private double NetForward(MoleculePool pool, ReactionEquation rx, bool coupledEc, bool recharge)
+    {
+        var defs = _chemistry.MoleculeDefinitions;
+        var inputs = rx.Inputs;
+        var outputs = rx.Outputs;
+        if (coupledEc)
+        {
+            inputs = inputs.AddCount(FunctionalMoleculeKind.EnergyCarrier, 1);
+            outputs = outputs.AddCount(FunctionalMoleculeKind.SpentEnergyCarrier, 1);
+        }
+
+        double logQ = 0.0;
+        double climbed = 0.0;
+        for (int k = 1; k <= WorldBiochemistryHelper.TotalMoleculeKindCount; k++)
+        {
+            var kind = (FunctionalMoleculeKind)k;
+            int net = outputs.GetCount(kind) - inputs.GetCount(kind);
+            if (net == 0)
+            {
+                continue;
+            }
+
+            int have = pool.GetCount(kind);
+            if (have == 0)
+            {
+                return net > 0 ? 1.0 : 0.0;
+            }
+
+            logQ += net * Math.Log(have);
+            climbed += net * defs[kind].BaseEnergyContent;
+        }
+
+        if (recharge)
+        {
+            // The molecule burned outside pays for this climb.
+            climbed -= defs[FunctionalMoleculeKind.EnergyCarrier].BaseEnergyContent
+                - defs[FunctionalMoleculeKind.SpentEnergyCarrier].BaseEnergyContent;
+        }
+
+        return Math.Max(0.0, 1.0 - Math.Exp(logQ + climbed));
     }
 
     private void ExecuteMacromoleculeReactions(
@@ -1600,8 +1692,6 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         _ = metrics;
         double baseScale = _parameters.BaseReactionRate;
         double ecRiskRewardScale = Math.Max(0.0, _parameters.EcRiskRewardScale);
-        double cellEnergy = WorldBiochemistryHelper.ComputeCellEnergyDensity(cell.FreeMolecules, _chemistry);
-        double ambientEnergyDensityTerm = cellEnergy / (1.0 + cellEnergy);
 
         for (int m = 0; m < org.Macromolecules.Count; m++)
         {
@@ -1626,7 +1716,10 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
 
                 bool isRechargeReaction = rx.Inputs.SpentEnergyCarrier > 0 && rx.Outputs.EnergyCarrier > 0 && rx.EnergyDelta < 0.0;
                 bool consumeCoupledEc = false;
-                if (rx.EnergyDelta < 0.0 && !isRechargeReaction)
+                // Only an uphill reaction (products hold more energy than reactants) needs a carrier; heat pays the barrier.
+                bool uphill = WorldBiochemistryHelper.ComputeCellEnergyDensity(rx.Outputs, _chemistry)
+                    > WorldBiochemistryHelper.ComputeCellEnergyDensity(rx.Inputs, _chemistry);
+                if (uphill && !isRechargeReaction)
                 {
                     if (rx.Inputs.EnergyCarrier == 0 && org.InternalPool.EnergyCarrier > 0)
                     {
@@ -1638,17 +1731,19 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
                     }
                 }
 
-                // Arrhenius factor on the reaction's own activation barrier.
+                // Arrhenius factor on the reaction's own activation barrier, slowed by the products already there.
                 double rawDrive = Math.Max(
                     0.0,
-                    (baseScale + rx.BaseRate) * reactionEase * ecSpeedBoost * Math.Exp(-rx.ActivationThreshold));
+                    (baseScale + rx.BaseRate) * reactionEase * ecSpeedBoost * Math.Exp(-rx.ActivationThreshold))
+                    * NetForward(org.InternalPool, rx, consumeCoupledEc, isRechargeReaction);
                 double fireChance = rawDrive / (1.0 + rawDrive);
-                if (isRechargeReaction)
+                if (fireChance <= 0.0 || _rng.NextDouble() >= fireChance)
                 {
-                    fireChance *= ambientEnergyDensityTerm;
+                    continue;
                 }
 
-                if (fireChance <= 0.0 || _rng.NextDouble() >= fireChance)
+                // The uphill recharge takes its energy from a molecule burned outside.
+                if (isRechargeReaction && !BurnOutside(ref cell))
                 {
                     continue;
                 }
@@ -1700,14 +1795,19 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
             return;
         }
 
+        // The cut lands on any molecule of the cell alike, so each target is hit by its share of the whole.
+        double macroCount = WorldBiochemistryHelper.ComputeMacromoleculeMoleculeCount(org.Macromolecules);
+        double body = Math.Max(1.0, macroCount + org.InternalPool.TotalCount + org.MembraneBarrierCount);
+
         // Unshielded HC can cleave free EC -> SEC (strictly conserved, smooth saturation).
-        if (org.InternalPool.EnergyCarrier > 0 && _rng.NextDouble() < (netHazard / (1.0 + netHazard)))
+        if (org.InternalPool.EnergyCarrier > 0 &&
+            _rng.NextDouble() < (netHazard / (1.0 + netHazard)) * (org.InternalPool.EnergyCarrier / body))
         {
             org.InternalPool = org.InternalPool.AddCount(FunctionalMoleculeKind.EnergyCarrier, -1);
             org.InternalPool = org.InternalPool.AddCount(FunctionalMoleculeKind.SpentEnergyCarrier, 1);
         }
 
-        // Disassemble 1 macromolecule back into InternalPool.DM (no last-macromolecule immunity; strictly conserved).
+        // Disassemble 1 macromolecule back into InternalPool (no last-macromolecule immunity; strictly conserved).
         if (org.Macromolecules.Count == 0)
         {
             return;
@@ -1715,22 +1815,30 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
 
         int victimIdx = _rng.NextInt(org.Macromolecules.Count);
         var victim = org.Macromolecules[victimIdx];
-        // The more stable the bonds of the picked macromolecule, the harder it is to cut.
-        double disasmDrive = netHazard * (1.0 - _chemistry.EvaluateMacromolecule(victim).Stability);
-        if (_rng.NextDouble() < (disasmDrive / (1.0 + disasmDrive)))
+
+        // A cutter meets every macromolecule but itself, so only the others can cut the victim.
+        double othersCut = 0.0;
+        for (int i = 0; i < org.Macromolecules.Count; i++)
         {
-            int totalMol = victim.GetMoleculeCost().TotalCount;
+            if (i != victimIdx)
+            {
+                othersCut = Math.Max(othersCut, _chemistry.EvaluateMacromolecule(org.Macromolecules[i]).HcDestructionFactor);
+            }
+        }
+
+        double victimHazard = Math.Clamp(othersCut, 0.0, 1.0) - protection;
+        if (victimHazard > 0.0 &&
+            _rng.NextDouble() < macroCount / body &&
+            FallsApart(victim, victimHazard, org.InternalPool))
+        {
             org.Macromolecules.RemoveAt(victimIdx);
             HcDisassemblyCount++;
-            org.InternalPool = org.InternalPool.AddCount(FunctionalMoleculeKind.DamagedMolecule, totalMol);
+            org.InternalPool += DegradeMolecules(victim);
             WorldBiochemistryHelper.ReevaluateOrganismChemistry(org, _chemistry);
         }
     }
 
-    // Each macromolecule is rolled once per tick and comes apart whole, the way it was assembled.
-    // Every bond adds k = BondBreakRate * ReactionEase * d * e * exp(-ActivationScale * Eb), and P = 1 - exp(-sum k):
-    // d is the mean degradation sensitivity of its two ends, e the share of them on the outside, and Eb the same
-    // barrier a reaction has to cross (bond strength lowered by the structure's mean catalytic lowering).
+    // Natural decay of every macromolecule, driven by BondBreakRate * ReactionEase.
     private bool ApplyDisassembly(OrganismState org, double reactionEase)
     {
         double drive = _parameters.BondBreakRate * reactionEase;
@@ -1744,8 +1852,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         for (int m = 0; m < org.Macromolecules.Count; m++)
         {
             var matrix = org.Macromolecules[m];
-            double hazard = drive * ComputeBondExposure(matrix);
-            if (hazard > 0.0 && _rng.NextDouble() < 1.0 - Math.Exp(-hazard))
+            if (FallsApart(matrix, drive, org.InternalPool))
             {
                 released += DegradeMolecules(matrix);
                 DisassemblyCount++;
@@ -1767,44 +1874,53 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         return true;
     }
 
-    // Sum over bonds of d * e * exp(-ActivationScale * Eb).
-    private double ComputeBondExposure(MacromoleculeMatrix matrix)
+    // The one rule for taking a macromolecule apart, whether by decay or by a cut. Every bond is rolled on its own:
+    // P = 1 - exp(-drive * exposure of its two ends * exp(dE - barrier)), and the whole comes apart once the bonds
+    // that still hold no longer keep it in one piece. Exposure of a molecule = open share of its four sides * degradation
+    // sensitivity; barrier = bond strength lowered by its own catalytic lowering; dE = how much more energy the outer
+    // molecules hold on average than the pool around them (0 in an empty pool).
+    private bool FallsApart(MacromoleculeMatrix matrix, double drive, MoleculePool pool)
     {
+        if (!(drive > 0.0))
+        {
+            return false;
+        }
+
         var cells = matrix.Cells;
-        int rows = matrix.Rows;
         int cols = matrix.Columns;
-
-        double loweringSum = 0.0;
-        int bonds = 0;
-        for (int i = 0; i < cells.Length; i++)
-        {
-            if (cells[i] == FunctionalMoleculeKind.None)
-            {
-                continue;
-            }
-
-            if ((i % cols) + 1 < cols && cells[i + 1] != FunctionalMoleculeKind.None)
-            {
-                loweringSum += _chemistry.GetInteraction(cells[i], cells[i + 1]).ActivationLowering;
-                bonds++;
-            }
-
-            if (i + cols < cells.Length && cells[i + cols] != FunctionalMoleculeKind.None)
-            {
-                loweringSum += _chemistry.GetInteraction(cells[i], cells[i + cols]).ActivationLowering;
-                bonds++;
-            }
-        }
-
-        if (bonds == 0)
-        {
-            return 0.0;
-        }
-
-        double barrierScale = _parameters.ActivationScale * _parameters.BondScale * (1.0 - (loweringSum / bonds));
         var defs = _chemistry.MoleculeDefinitions;
-        double sum = 0.0;
+        Span<double> exposure = stackalloc double[cells.Length];
+        Span<int> piece = stackalloc int[cells.Length];
+        double outerEnergy = 0.0;
+        int outerCount = 0;
+        int pieces = 0;
+        for (int i = 0; i < cells.Length; i++)
+        {
+            piece[i] = i;
+            if (cells[i] == FunctionalMoleculeKind.None)
+            {
+                continue;
+            }
 
+            pieces++;
+            int c = i % cols;
+            int open = 4;
+            if (c > 0 && cells[i - 1] != FunctionalMoleculeKind.None) open--;
+            if (c + 1 < cols && cells[i + 1] != FunctionalMoleculeKind.None) open--;
+            if (i >= cols && cells[i - cols] != FunctionalMoleculeKind.None) open--;
+            if (i + cols < cells.Length && cells[i + cols] != FunctionalMoleculeKind.None) open--;
+            exposure[i] = open / 4.0 * defs[cells[i]].DegradationSensitivity;
+            if (open > 0)
+            {
+                outerEnergy += defs[cells[i]].BaseEnergyContent;
+                outerCount++;
+            }
+        }
+
+        double energyDrop = pool.TotalCount > 0 && outerCount > 0
+            ? (outerEnergy / outerCount) - (WorldBiochemistryHelper.ComputeCellEnergyDensity(pool, _chemistry) / pool.TotalCount)
+            : 0.0;
+        double barrierScale = _parameters.ActivationScale * _parameters.BondScale;
         for (int i = 0; i < cells.Length; i++)
         {
             if (cells[i] == FunctionalMoleculeKind.None)
@@ -1812,45 +1928,41 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
                 continue;
             }
 
-            if ((i % cols) + 1 < cols && cells[i + 1] != FunctionalMoleculeKind.None)
+            if ((i % cols) + 1 < cols && Holds(i, i + 1, exposure))
             {
-                AddBond(i, i + 1);
+                Join(i, i + 1, piece);
             }
 
-            if (i + cols < cells.Length && cells[i + cols] != FunctionalMoleculeKind.None)
+            if (i + cols < cells.Length && Holds(i, i + cols, exposure))
             {
-                AddBond(i, i + cols);
+                Join(i, i + cols, piece);
             }
         }
 
-        return sum;
+        return pieces > 1;
 
-        void AddBond(int a, int b)
+        bool Holds(int a, int b, ReadOnlySpan<double> exposed)
         {
-            double exposed = ((IsOuter(a) ? 1.0 : 0.0) + (IsOuter(b) ? 1.0 : 0.0)) * 0.5;
-            if (exposed <= 0.0)
+            if (matrix.Cells[b] == FunctionalMoleculeKind.None)
             {
-                return;
+                return false;
             }
 
-            var kindA = matrix.Cells[a];
-            var kindB = matrix.Cells[b];
-            double sensitivity = 0.5 * (
-                (defs.TryGetValue(kindA, out var da) ? da.DegradationSensitivity : 0.0) +
-                (defs.TryGetValue(kindB, out var db) ? db.DegradationSensitivity : 0.0));
-            double affinity = _chemistry.GetInteraction(kindA, kindB).BondAffinity;
-            sum += sensitivity * exposed * Math.Exp(-barrierScale * affinity);
+            var bond = _chemistry.GetInteraction(matrix.Cells[a], matrix.Cells[b]);
+            double barrier = barrierScale * (1.0 - bond.ActivationLowering) * bond.BondAffinity;
+            double hazard = drive * (exposed[a] + exposed[b]) * Math.Exp(energyDrop - barrier);
+            return _rng.NextDouble() >= 1.0 - Math.Exp(-hazard);
         }
 
-        // Touches a gap or the frame edge.
-        bool IsOuter(int i)
+        void Join(int a, int b, Span<int> root)
         {
-            int r = i / cols;
-            int c = i % cols;
-            var all = matrix.Cells;
-            return r == 0 || r == rows - 1 || c == 0 || c == cols - 1 ||
-                all[i - 1] == FunctionalMoleculeKind.None || all[i + 1] == FunctionalMoleculeKind.None ||
-                all[i - cols] == FunctionalMoleculeKind.None || all[i + cols] == FunctionalMoleculeKind.None;
+            while (root[a] != a) a = root[a];
+            while (root[b] != b) b = root[b];
+            if (a != b)
+            {
+                root[a] = b;
+                pieces--;
+            }
         }
     }
 
@@ -1930,12 +2042,6 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
             return;
         }
 
-        // Attack requires real physical EC -> SEC fuel (no abstract EnergyReserve attack fuel).
-        if (attacker.InternalPool.EnergyCarrier <= 0)
-        {
-            return;
-        }
-
         int targetIdx = FindCleavageTarget(attacker, attackerIdx, deadFlags);
         if (targetIdx < 0)
         {
@@ -1954,14 +2060,13 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
             return;
         }
 
-        // Consume real EC -> SEC to drive cleavage.
-        attacker.InternalPool = attacker.InternalPool.AddCount(FunctionalMoleculeKind.EnergyCarrier, -1);
-        attacker.InternalPool = attacker.InternalPool.AddCount(FunctionalMoleculeKind.SpentEnergyCarrier, 1);
-
-        if (_rng.NextDouble() < (1.0 - attackerGate))
+        // The cut can land on the attacker's own membrane, by its share of the two that touch.
+        double ownShare = attacker.MembraneBarrierCount
+            / (double)Math.Max(1, attacker.MembraneBarrierCount + target.MembraneBarrierCount);
+        if (_rng.NextDouble() < (1.0 - attackerGate) * ownShare)
         {
             int aCellIdx = GetCellIndex(attacker.GridX, attacker.GridY);
-            ApplyMembraneBarrierLoss(attacker, ref _cells[aCellIdx], 1);
+            ShedMembrane(attacker, ref _cells[aCellIdx], 1);
         }
 
         // Continuous extraction amount (no binary >= 0.48 step).
@@ -1981,11 +2086,29 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
             extracted++;
         }
 
-        // Hydrolytic damage physically wears target membrane AB into 1/2 DM inside + 1/2 DM outside.
+        // Hydrolytic damage takes AB off the target's membrane, by the same rule as wear.
         double targetDefense = targetMetrics.Containment * target.BoundaryIntegrity;
         int tCellIdx = GetCellIndex(target.GridX, target.GridY);
         int barrierDamage = Math.Max(1, _rng.StochasticRound((1.0 + externalHydrolysis) / (1.0 + targetDefense)));
-        ApplyMembraneBarrierLoss(target, ref _cells[tCellIdx], barrierDamage);
+        ShedMembrane(target, ref _cells[tCellIdx], barrierDamage);
+
+        // The same cut also meets the target's macromolecules; the pieces go to the attacker.
+        if (target.Macromolecules.Count > 0)
+        {
+            int preyIdx = _rng.NextInt(target.Macromolecules.Count);
+            var prey = target.Macromolecules[preyIdx];
+            double macroCount = WorldBiochemistryHelper.ComputeMacromoleculeMoleculeCount(target.Macromolecules);
+            double share = macroCount / (macroCount + target.InternalPool.TotalCount + target.MembraneBarrierCount);
+            if (_rng.NextDouble() < share && FallsApart(prey, externalHydrolysis, target.InternalPool))
+            {
+                var pieces = DegradeMolecules(prey);
+                target.Macromolecules.RemoveAt(preyIdx);
+                attacker.InternalPool += pieces;
+                extracted += pieces.TotalCount;
+                WorldBiochemistryHelper.ReevaluateOrganismChemistry(target, _chemistry);
+            }
+        }
+
         target.BoundaryIntegrity = WorldBiochemistryHelper.ComputeBoundaryIntegrity(target);
 
         if (extracted > 0)
@@ -2134,7 +2257,9 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
             dirOrder[3] = 3;
             _rng.Shuffle(dirOrder);
 
-            double bestScore = ScoreChemotaxisCell(org, metrics, currentCell, isCurrent: true);
+            Span<double> permeability = stackalloc double[WorldBiochemistryHelper.TotalMoleculeKindCount];
+            FillPermeability(org, metrics, permeability);
+            double bestScore = ScoreChemotaxisCell(org, permeability, currentCell, isCurrent: true);
             int bestX = org.GridX;
             int bestY = org.GridY;
             int bestCell = currentCell;
@@ -2147,7 +2272,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
                 int ny = WrapCoord(org.GridY + dy, _gridHeight);
                 int nCell = (ny * _gridWidth) + nx;
 
-                double score = ScoreChemotaxisCell(org, metrics, nCell, isCurrent: false);
+                double score = ScoreChemotaxisCell(org, permeability, nCell, isCurrent: false);
                 // Equal scores are chosen among uniformly.
                 if (score > bestScore)
                 {
@@ -2195,185 +2320,210 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         }
     }
 
-    private double ScoreChemotaxisCell(OrganismState org, CellMetrics metrics, int cellIdx, bool isCurrent)
+    private double ScoreChemotaxisCell(OrganismState org, ReadOnlySpan<double> permeability, int cellIdx, bool isCurrent)
     {
         ref readonly var cell = ref _cells[cellIdx];
         double sensorScore = 0.0;
         int sharers = _cellCount[cellIdx] + (isCurrent ? 0 : 1);
 
-        // Sense ALL 10 molecules solely through membrane GatePermeability[0..9] and concentration gradient.
+        // A cell senses each kind as well as that kind gets through its membrane.
         for (int k = 1; k <= WorldBiochemistryHelper.TotalMoleculeKindCount; k++)
         {
             var kind = (FunctionalMoleculeKind)k;
-            double gate = Math.Clamp(metrics.GatePermeability[k - 1], 0.0, 1.0);
-            if (gate <= 0.0)
-            {
-                continue;
-            }
-
             int ext = cell.FreeMolecules.GetCount(kind);
             int internalCount = org.InternalPool.GetCount(kind);
-            sensorScore += gate * (((double)ext / Math.Max(1, sharers)) - internalCount);
+            sensorScore += permeability[k - 1] * (((double)ext / Math.Max(1, sharers)) - internalCount);
         }
 
         return sensorScore;
     }
 
-    private void TryDivide(
+    private void DivideOrCopy(
         OrganismState org,
-        bool[] deadFlags,
         List<OrganismState> newborns,
         CellMetrics metrics,
         Span<int> dirOrder)
     {
-        _ = deadFlags;
+        // The population limit only holds back one more cell, never the copying.
         int memorySafetyPopLimit = Math.Max(2048, _parameters.CarryingCapacity);
-        if (_organisms.Count + newborns.Count >= memorySafetyPopLimit)
+        double replicationDrive = Math.Max(0.0, metrics.ReplicationThroughput) * (1.0 + Math.Max(0.0, metrics.ReplicationEcEfficiency));
+        double replicationChance = replicationDrive / (1.0 + replicationDrive);
+
+        // Dividing is a function of the macromolecules too, driven like the copying.
+        if (_organisms.Count + newborns.Count < memorySafetyPopLimit &&
+            metrics.HasReplicationRole &&
+            _rng.NextDouble() < replicationChance &&
+            TryDivide(org, newborns, dirOrder))
         {
             return;
         }
 
-        if (org.InternalPool.EnergyCarrier < 1)
+        // Template-driven copying requires EC and HasReplicationRole (TM pairing). No floor probability when absent.
+        if (org.InternalPool.EnergyCarrier < 1 || !metrics.HasReplicationRole || metrics.ReplicationThroughput <= 0.0)
         {
             return;
         }
 
-        // Template-driven division requires HasReplicationRole (TM pairing). No floor probability when absent.
-        if (!metrics.HasReplicationRole || metrics.ReplicationThroughput <= 0.0)
+        if (_rng.NextDouble() <= replicationChance)
+        {
+            CopyMacromolecule(org, metrics);
+        }
+    }
+
+    // One macromolecule drawn at random is the template; a copy costs 1 EC -> SEC and every molecule in it.
+    private void CopyMacromolecule(OrganismState org, CellMetrics metrics)
+    {
+        int count = org.Macromolecules.Count;
+        if (count >= MemorySafetyMaxMacromolecules)
         {
             return;
         }
 
-        double divDrive = metrics.ReplicationThroughput * (1.0 + Math.Max(0.0, metrics.ReplicationEcEfficiency));
-        double divChance = divDrive / (1.0 + divDrive);
-        if (_rng.NextDouble() > divChance)
+        var template = org.Macromolecules[_rng.NextInt(count)];
+        var fueled = org.InternalPool
+            .AddCount(FunctionalMoleculeKind.EnergyCarrier, -1)
+            .AddCount(FunctionalMoleculeKind.SpentEnergyCarrier, 1);
+        var (copy, eventKind) = BuildCopy(template, org, metrics);
+        var cost = WorldBiochemistryHelper.ComputeMacromoleculesCost(copy);
+        if (count + copy.Count > MemorySafetyMaxMacromolecules || !fueled.ContainsAtLeast(cost))
         {
-            return;
-        }
-
-        var (daughterMacros, mutationEventKind, mutationNote) = BuildDaughterMacromolecules(org, metrics);
-        var macroCost = WorldBiochemistryHelper.ComputeMacromoleculesCost(daughterMacros);
-
-        // Division consumes 1 EC -> SEC per daughter macromolecule (strictly conserved).
-        int divisionEcCost = Math.Max(1, daughterMacros.Count);
-        bool hasEnoughEc = org.InternalPool.EnergyCarrier >= divisionEcCost;
-        var fueledPool = hasEnoughEc
-            ? org.InternalPool
-                .AddCount(FunctionalMoleculeKind.EnergyCarrier, -divisionEcCost)
-                .AddCount(FunctionalMoleculeKind.SpentEnergyCarrier, divisionEcCost)
-            : org.InternalPool;
-
-        if (!hasEnoughEc || !fueledPool.ContainsAtLeast(macroCost))
-        {
-            daughterMacros = new List<MacromoleculeMatrix>(org.Macromolecules);
-            mutationEventKind = null;
-            mutationNote = null;
-            macroCost = WorldBiochemistryHelper.ComputeMacromoleculesCost(daughterMacros);
-            divisionEcCost = Math.Max(1, daughterMacros.Count);
-            if (org.InternalPool.EnergyCarrier < divisionEcCost)
-            {
-                return;
-            }
-
-            fueledPool = org.InternalPool
-                .AddCount(FunctionalMoleculeKind.EnergyCarrier, -divisionEcCost)
-                .AddCount(FunctionalMoleculeKind.SpentEnergyCarrier, divisionEcCost);
-
-            if (!fueledPool.ContainsAtLeast(macroCost))
+            // The mutant cannot be built; a faithful copy may still be.
+            (copy, eventKind) = ([template], null);
+            cost = template.GetMoleculeCost();
+            if (!fueled.ContainsAtLeast(cost))
             {
                 return;
             }
         }
 
-        var remainingAfterMacros = fueledPool - macroCost;
-        // Proportionally split all molecules (including HC, DM, SEC) from parent InternalPool with strict conservation.
+        org.InternalPool = fueled - cost;
+        org.Macromolecules.AddRange(copy);
+        WorldBiochemistryHelper.ReevaluateOrganismChemistry(org, _chemistry);
+        if (eventKind is not null)
+        {
+            RecordEvent(eventKind, org.SpeciesId, $"{org.OrganismId} built {string.Join(" + ", copy.Select(static m => $"{m.Rows}x{m.Columns}"))} while copying {template.Rows}x{template.Columns}.");
+        }
+    }
+
+    // The faithful copy, or what a mutation makes of it: a new random piece, a point change or a resize, unbiased.
+    private (List<MacromoleculeMatrix> Copy, string? EventKind) BuildCopy(
+        MacromoleculeMatrix template,
+        OrganismState org,
+        CellMetrics metrics)
+    {
+        // Spontaneous mutation and the copier's own error are independent events.
+        double errorOdds = Math.Max(0.0, metrics.ReplicationEcErrorRate);
+        double errorChance = errorOdds / (1.0 + errorOdds);
+        double mutChance = 1.0 - ((1.0 - _parameters.MutationChance) * (1.0 - errorChance));
+        if (_rng.NextDouble() >= mutChance)
+        {
+            return ([template], null);
+        }
+
+        int mutationType = _rng.NextInt(3);
+        if (mutationType == 0 && RollAssembly(org, metrics) &&
+            TrySynthesizeAuxiliaryMacromolecule(org.InternalPool) is { } fresh)
+        {
+            return ([fresh], "MacroGain");
+        }
+
+        var fragments = (mutationType == 2 ? ResizeMatrix(template) : PointMutateMatrix(template)).SplitFragments();
+        return fragments.Count > 0 && fragments.All(f => _chemistry.IsValidMutation(template, f, out _))
+            ? ([.. fragments], "Mutation")
+            : ([template], null);
+    }
+
+    // Everything the cell holds is halved kind by kind: macromolecules, pool and membrane.
+    private bool TryDivide(OrganismState org, List<OrganismState> newborns, Span<int> dirOrder)
+    {
+        if (org.Macromolecules.Count < 2 || org.MembraneBarrierCount < 2)
+        {
+            return false;
+        }
+
+        var kept = new List<MacromoleculeMatrix>();
+        var given = new List<MacromoleculeMatrix>();
+        foreach (var same in org.Macromolecules.GroupBy(static m => m.ComputeSignature()))
+        {
+            int share = Half(same.Count());
+            given.AddRange(same.Take(share));
+            kept.AddRange(same.Skip(share));
+        }
+
+        // A half without macromolecules is not a cell.
+        if (kept.Count == 0 || given.Count == 0)
+        {
+            return false;
+        }
+
         var daughterPool = MoleculePool.Empty;
         for (int k = 1; k <= WorldBiochemistryHelper.TotalMoleculeKindCount; k++)
         {
             var kind = (FunctionalMoleculeKind)k;
-            int avail = remainingAfterMacros.GetCount(kind);
-            if (avail <= 0)
-            {
-                continue;
-            }
-
-            int share = avail / 2;
-            if ((avail & 1) == 1 && _rng.NextDouble() < 0.5)
-            {
-                share++;
-            }
-
-            if (share > 0)
-            {
-                daughterPool = daughterPool.WithCount(kind, share);
-            }
+            daughterPool = daughterPool.WithCount(kind, Half(org.InternalPool.GetCount(kind)));
         }
 
-        var leftover = remainingAfterMacros - daughterPool;
-        // Real physical AB membrane split between parent and daughter.
-        // Halved between parent and daughter; an odd molecule stays with the parent.
-        int daughterMembraneFromParent = org.MembraneBarrierCount / 2;
-        if (daughterMembraneFromParent <= 0)
-        {
-            return;
-        }
-
-        // Strict conservation across all pools and physical membrane AB (including divisionEcCost EC -> SEC division drive).
-        org.InternalPool = leftover;
-        org.MembraneBarrierCount -= daughterMembraneFromParent;
+        int daughterMembrane = Half(org.MembraneBarrierCount);
+        org.InternalPool -= daughterPool;
+        org.MembraneBarrierCount -= daughterMembrane;
+        org.Macromolecules.Clear();
+        org.Macromolecules.AddRange(kept);
         org.BoundaryIntegrity = WorldBiochemistryHelper.ComputeBoundaryIntegrity(org);
-        org.EnergyReserve = ComputePhysicalEnergyProjection(org);
+        WorldBiochemistryHelper.ReevaluateOrganismChemistry(org, _chemistry);
 
         var (nx, ny) = ChooseDivisionTargetCell(org.GridX, org.GridY, dirOrder);
-
-        string genomeSignature = WorldBiochemistryHelper.ComputeGenomeSignature(daughterMacros);
-        string speciesId = GetOrRegisterSpecies(genomeSignature, out bool isNewSpecies);
-        string speciesName = WorldBiochemistryHelper.BuildDynamicSpeciesName(
-            ExtractSpeciesSeqOrFallback(speciesId),
-            daughterMacros,
-            _chemistry);
-
-        var daughter = new OrganismState
-        {
-            OrganismId = $"org-{_nextOrganismSeq++}",
-            SpeciesId = speciesId,
-            SpeciesName = speciesName,
-            GridX = nx,
-            GridY = ny,
-            PositionX = nx + 0.5,
-            PositionY = ny + 0.5,
-            MembraneBarrierCount = daughterMembraneFromParent,
-            AgeTicks = 0,
-            Generation = org.Generation + 1,
-            InternalPool = daughterPool,
-            Macromolecules = daughterMacros
-        };
-        daughter.BoundaryIntegrity = WorldBiochemistryHelper.ComputeBoundaryIntegrity(daughter);
-
-        WorldBiochemistryHelper.ReevaluateOrganismChemistry(daughter, _chemistry);
-        daughter.EnergyReserve = ComputePhysicalEnergyProjection(daughter);
+        var daughter = CreateOrganism(given, daughterPool, daughterMembrane, nx, ny, org.Generation + 1, out bool isNewSpecies);
         newborns.Add(daughter);
         DivisionCount++;
+        _cellCount[(ny * _gridWidth) + nx]++;
 
-        int targetCell = (ny * _gridWidth) + nx;
-        _cellCount[targetCell]++;
-
-        if (mutationEventKind == "MacroGain")
+        if (isNewSpecies)
         {
-            RecordEvent("MacroGain", speciesId, $"{org.OrganismId} -> {daughter.OrganismId} gained macromolecule ({daughterMacros.Count}M): {mutationNote}");
-        }
-        else if (isNewSpecies)
-        {
-            RecordEvent("Speciation", speciesId, $"{org.OrganismId} speciated into {daughter.OrganismId} ({speciesId}, {daughterMacros.Count}M, Gen {daughter.Generation}).");
-        }
-        else if (mutationEventKind == "Mutation")
-        {
-            RecordEvent("Mutation", speciesId, $"{org.OrganismId} -> {daughter.OrganismId} mutated: {mutationNote}");
+            RecordEvent("Speciation", daughter.SpeciesId, $"{org.OrganismId} speciated into {daughter.OrganismId} ({daughter.SpeciesId}, {given.Count}M, Gen {daughter.Generation}).");
         }
         else
         {
-            RecordEvent("Division", speciesId, $"{org.OrganismId} divided into {daughter.OrganismId} (Gen {daughter.Generation}, {daughterMacros.Count}M).");
+            RecordEvent("Division", daughter.SpeciesId, $"{org.OrganismId} divided into {daughter.OrganismId} (Gen {daughter.Generation}, {given.Count}M).");
         }
+
+        return true;
+    }
+
+    // Half of a count; the odd one goes either way.
+    private int Half(int count) =>
+        (count / 2) + ((count & 1) == 1 && _rng.NextDouble() < 0.5 ? 1 : 0);
+
+    private OrganismState CreateOrganism(
+        List<MacromoleculeMatrix> macros,
+        MoleculePool pool,
+        int membrane,
+        int x,
+        int y,
+        int generation,
+        out bool isNewSpecies)
+    {
+        string speciesId = GetOrRegisterSpecies(WorldBiochemistryHelper.ComputeGenomeSignature(macros), out isNewSpecies);
+        var org = new OrganismState
+        {
+            OrganismId = $"org-{_nextOrganismSeq++}",
+            SpeciesId = speciesId,
+            SpeciesName = WorldBiochemistryHelper.BuildDynamicSpeciesName(
+                ExtractSpeciesSeqOrFallback(speciesId),
+                macros,
+                _chemistry),
+            GridX = x,
+            GridY = y,
+            PositionX = x + 0.5,
+            PositionY = y + 0.5,
+            MembraneBarrierCount = membrane,
+            Generation = generation,
+            InternalPool = pool,
+            Macromolecules = macros
+        };
+        org.BoundaryIntegrity = WorldBiochemistryHelper.ComputeBoundaryIntegrity(org);
+        WorldBiochemistryHelper.ReevaluateOrganismChemistry(org, _chemistry);
+        org.EnergyReserve = ComputePhysicalEnergyProjection(org);
+        return org;
     }
 
     private (int X, int Y) ChooseDivisionTargetCell(int px, int py, Span<int> dirOrder)
@@ -2428,57 +2578,6 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         return (bestX, bestY);
     }
 
-    private (List<MacromoleculeMatrix> Macros, string? EventKind, string? Note) BuildDaughterMacromolecules(
-        OrganismState parent,
-        CellMetrics metrics)
-    {
-        var clones = new List<MacromoleculeMatrix>(parent.Macromolecules);
-        // Spontaneous mutation and the divider's own error are independent events.
-        double errorOdds = Math.Max(0.0, metrics.ReplicationEcErrorRate);
-        double errorChance = errorOdds / (1.0 + errorOdds);
-        double mutChance = 1.0 - ((1.0 - _parameters.MutationChance) * (1.0 - errorChance));
-        if (_rng.NextDouble() >= mutChance || clones.Count == 0)
-        {
-            return (clones, null, null);
-        }
-
-        // Mutation type (gain, point, resize) is unbiased.
-        int mutationType = _rng.NextInt(3);
-
-        if (clones.Count < MemorySafetyMaxMacromolecules && mutationType == 0 && RollAssembly(parent, metrics))
-        {
-            var newMacro = TrySynthesizeAuxiliaryMacromolecule(parent.InternalPool);
-            if (newMacro is not null)
-            {
-                clones.Add(newMacro);
-                return (clones, "MacroGain", $"{newMacro.Rows}x{newMacro.Columns}");
-            }
-        }
-
-        int matIdx = _rng.NextInt(clones.Count);
-        var sourceMat = clones[matIdx];
-        MacromoleculeMatrix? candidate = mutationType == 2
-            ? TryResizeMatrix(sourceMat)
-            : TryPointMutateMatrix(sourceMat);
-
-        if (candidate is null)
-        {
-            return (clones, null, null);
-        }
-
-        var fragments = candidate.SplitFragments();
-        if (fragments.Count == 0 ||
-            clones.Count - 1 + fragments.Count > MemorySafetyMaxMacromolecules ||
-            !fragments.All(f => _chemistry.IsValidMutation(sourceMat, f, out _)))
-        {
-            return (clones, null, null);
-        }
-
-        clones.RemoveAt(matIdx);
-        clones.InsertRange(matIdx, fragments);
-        return (clones, "Mutation", $"M{matIdx} {candidate.Rows}x{candidate.Columns}");
-    }
-
     // More cleaving, catalytic and redox molecules in the parent make an assembly more likely.
     private bool RollAssembly(OrganismState parent, CellMetrics metrics)
     {
@@ -2507,7 +2606,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
             : null;
     }
 
-    private MacromoleculeMatrix? TryPointMutateMatrix(MacromoleculeMatrix source)
+    private MacromoleculeMatrix PointMutateMatrix(MacromoleculeMatrix source)
     {
         var cells = (FunctionalMoleculeKind[])source.Cells.Clone();
         int idx = _rng.NextInt(cells.Length);
@@ -2522,7 +2621,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         return new MacromoleculeMatrix(source.Rows, source.Columns, cells);
     }
 
-    private MacromoleculeMatrix? TryResizeMatrix(MacromoleculeMatrix source)
+    private MacromoleculeMatrix ResizeMatrix(MacromoleculeMatrix source)
     {
         bool grow = _rng.NextDouble() < 0.5;
         int newRows = source.Rows;
@@ -2540,7 +2639,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
 
         if (newRows == source.Rows && newCols == source.Columns)
         {
-            return TryPointMutateMatrix(source);
+            return PointMutateMatrix(source);
         }
 
         var cells = new FunctionalMoleculeKind[newRows * newCols];
@@ -2758,36 +2857,9 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
 
         int x = cellIdx % _gridWidth;
         int y = cellIdx / _gridWidth;
-        var macros = new List<MacromoleculeMatrix>(1) { matrix };
-
-        string sig = WorldBiochemistryHelper.ComputeGenomeSignature(macros);
-        string speciesId = GetOrRegisterSpecies(sig, out _);
-        string speciesName = WorldBiochemistryHelper.BuildDynamicSpeciesName(
-            ExtractSpeciesSeqOrFallback(speciesId),
-            macros,
-            _chemistry);
-
-        var org = new OrganismState
-        {
-            OrganismId = $"org-{_nextOrganismSeq++}",
-            SpeciesId = speciesId,
-            SpeciesName = speciesName,
-            GridX = x,
-            GridY = y,
-            PositionX = x + 0.5,
-            PositionY = y + 0.5,
-            MembraneBarrierCount = membraneAb,
-            AgeTicks = 0,
-            Generation = 1,
-            InternalPool = starterPool,
-            Macromolecules = macros
-        };
-        org.BoundaryIntegrity = WorldBiochemistryHelper.ComputeBoundaryIntegrity(org);
-
-        WorldBiochemistryHelper.ReevaluateOrganismChemistry(org, _chemistry);
-        org.EnergyReserve = ComputePhysicalEnergyProjection(org);
+        var org = CreateOrganism([matrix], starterPool, membraneAb, x, y, generation: 1, out _);
         _organisms.Add(org);
-        RecordEvent("SporeRegeneration", speciesId, $"{org.OrganismId} ({speciesId}) emerged via empty-zone micro-colony germination at ({x},{y}) using {totalCost.TotalCount} conserved mol.");
+        RecordEvent("SporeRegeneration", org.SpeciesId, $"{org.OrganismId} ({org.SpeciesId}) emerged via empty-zone micro-colony germination at ({x},{y}) using {totalCost.TotalCount} conserved mol.");
         return true;
     }
 
@@ -2868,28 +2940,12 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         RecordEvent("Lysis", org.SpeciesId, $"{org.OrganismId} lysed at age {org.AgeTicks} ({reason}); returned {returned.TotalCount} mol to the cell.");
     }
 
-    private int CountAliveInCell(int cellIdx, bool[] deadFlags)
-    {
-        int count = 0;
-        for (int head = _cellHead[cellIdx]; head >= 0; head = _orgNext[head])
-        {
-            if (!deadFlags[head])
-            {
-                count++;
-            }
-        }
-
-        return count;
-    }
-
     private CellMetrics ComputeCellMetrics(OrganismState org)
     {
         var metrics = new CellMetrics();
         int count = org.Macromolecules.Count;
         if (count == 0)
         {
-            Array.Fill(metrics.GatePermeability, _parameters.UnsealedMembranePermeability);
-            metrics.MembranePermeability = _parameters.UnsealedMembranePermeability;
             return metrics;
         }
 
@@ -2915,6 +2971,7 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
             if (p.HasMembraneRole)
             {
                 memCount++;
+                metrics.GateCarrierCount += p.SynthesisCost.TransmembraneCarrier;
                 alGateSum += p.AlGateSensitivity;
                 tcPermSum += p.Permeability;
                 if (p.GatePermeability is { Length: >= WorldBiochemistryHelper.TotalMoleculeKindCount } gp)
@@ -2968,9 +3025,6 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
         double invCount = 1.0 / count;
         metrics.MeanStability = Math.Clamp(stabilitySum * invCount, 0.0, 1.0);
         metrics.HasMembraneRole = memCount > 0;
-        metrics.MembranePermeability = memCount > 0
-            ? Math.Clamp(tcPermSum / memCount, 0.0, 1.0)
-            : _parameters.UnsealedMembranePermeability;
         metrics.AbProtectionFactor = Math.Clamp(abProtMax, 0.0, 1.0);
         metrics.HcDestructionFactor = Math.Clamp(maxHc, 0.0, 1.0);
         metrics.AlGateSensitivity = memCount > 0 ? Math.Clamp(alGateSum / memCount, 0.0, 1.0) : 0.0;
@@ -2983,16 +3037,9 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
                 metrics.GatePermeability[k] = Math.Clamp(metrics.GatePermeability[k] * invMem, 0.0, 1.0);
             }
         }
-        else
-        {
-            Array.Fill(metrics.GatePermeability, _parameters.UnsealedMembranePermeability);
-        }
 
         metrics.Containment = memCount > 0
-            ? Math.Clamp((metrics.AbProtectionFactor + (1.0 - metrics.MembranePermeability)) / 2.0, 0.0, 1.0)
-            : 0.0;
-        metrics.SelectiveExchange = (memCount > 0 && metrics.HasActiveTransportDrive)
-            ? Math.Clamp(metrics.AlGateSensitivity, 0.0, 1.0)
+            ? Math.Clamp((metrics.AbProtectionFactor + (1.0 - Math.Clamp(tcPermSum / memCount, 0.0, 1.0))) / 2.0, 0.0, 1.0)
             : 0.0;
         metrics.EnergyHarvestDrive = metrics.HasCatalyticRole
             ? Math.Max(0.0, energyDriveMax)
@@ -3227,7 +3274,6 @@ public sealed class EvolutionWorldSimulation : IWorldSimulation
             EcRiskRewardScale = Sanitize(p.EcRiskRewardScale, 0.0, 10.0, 1.0),
             BrownianDriftProbability = NonNegative(p.BrownianDriftProbability, Defaults.BrownianDriftProbability),
             EnvironmentalChargeRate = NonNegative(p.EnvironmentalChargeRate, Defaults.EnvironmentalChargeRate),
-            UnsealedMembranePermeability = NonNegative(p.UnsealedMembranePermeability, Defaults.UnsealedMembranePermeability),
             AssemblyRate = NonNegative(p.AssemblyRate, Defaults.AssemblyRate),
             BondBreakRate = NonNegative(p.BondBreakRate, Defaults.BondBreakRate),
             MembraneBarrierHeight = NonNegative(p.MembraneBarrierHeight, Defaults.MembraneBarrierHeight),

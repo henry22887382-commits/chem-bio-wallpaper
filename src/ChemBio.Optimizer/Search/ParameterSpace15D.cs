@@ -65,7 +65,6 @@ internal static class ParameterSpace15D
         LogDim("EcRiskRewardScale", 4, 59, p => p.EcRiskRewardScale, (p, v) => p with { EcRiskRewardScale = v }),
         LogDim("BrownianDriftProbability", 4, 61, p => p.BrownianDriftProbability, (p, v) => p with { BrownianDriftProbability = v }),
         LogDim("EnvironmentalChargeRate", 4, 67, p => p.EnvironmentalChargeRate, (p, v) => p with { EnvironmentalChargeRate = v }),
-        LogDim("UnsealedMembranePermeability", 2, 71, p => p.UnsealedMembranePermeability, (p, v) => p with { UnsealedMembranePermeability = v }),
         LogDim("AssemblyRate", 4, 73, p => p.AssemblyRate, (p, v) => p with { AssemblyRate = v }),
         LogDim("BondScale", 4, 79, p => p.BondScale, (p, v) => p with { BondScale = v }),
         LogDim("ActivationScale", 4, 83, p => p.ActivationScale, (p, v) => p with { ActivationScale = v }),
