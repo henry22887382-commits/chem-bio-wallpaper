@@ -251,6 +251,7 @@ public sealed class WindowsWallpaperHost : IWallpaperApplicationHost
 
             // Load best_params.json if present (working directory first, then AppContext.BaseDirectory).
             _settings = LoadBestParamsIfPresent(_settings);
+            _settings = ApplyDeviceSeed(_settings);
 
             // Resolve chemistry & initialize simulation, then try resuming autosave snapshot.
             _chemistry = ModuleResolver.Resolve<IChemistryRules, PlaceholderChemistryRules>(
@@ -1074,6 +1075,27 @@ public sealed class WindowsWallpaperHost : IWallpaperApplicationHost
         }
 
         HostLogger.Info("No valid best_params.json found; using default SimulationParameters.");
+        return settings;
+    }
+
+    // Each computer starts its own universe; a resumed autosave keeps the seed stored in it.
+    private static AppSettings ApplyDeviceSeed(AppSettings settings)
+    {
+        try
+        {
+            if (DeviceSeed.TryCompute() is int seed)
+            {
+                HostLogger.Info($"World seed from device id: {seed}.");
+                return settings with { Simulation = settings.Simulation with { RandomSeed = seed } };
+            }
+
+            HostLogger.Warn("No device id found; keeping the seed from the parameters.");
+        }
+        catch (Exception ex)
+        {
+            HostLogger.Warn($"Could not read the device id; keeping the seed from the parameters: {ex.Message}");
+        }
+
         return settings;
     }
 

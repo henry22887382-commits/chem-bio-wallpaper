@@ -26,6 +26,12 @@ public sealed record SimulationParameters
     public double UnsealedMembranePermeability { get; init; } = 1.0;
     // k in the macromolecule assembly odds x = k * (HC + CR + RM of the parent) * (1 + parent cutting strength).
     public double AssemblyRate { get; init; } = 1.0;
+    // Rate of bond decay: each exposed bond of a macromolecule adds k = rate * ReactionEase * d * e * exp(-barrier).
+    public double BondBreakRate { get; init; } = 0.05;
+    // G in the passive rate e^(-G * (1 - affinity to AB)) across the covered part of a membrane without carriers.
+    public double MembraneBarrierHeight { get; init; } = 10.0;
+    // Weight of the empty gap when a matrix position is drawn, in units of one molecule kind (0 = never a gap).
+    public double GapWeight { get; init; } = 1.0;
     // Chemistry knobs: bond energy scale and activation energy scale of the pseudo-chemistry rules.
     public double BondScale { get; init; } = 1.0;
     public double ActivationScale { get; init; } = 1.0;

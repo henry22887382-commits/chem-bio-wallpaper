@@ -13,7 +13,9 @@ namespace ChemBio.Core.Chemistry;
 [TreeModule(Priority = 10)]
 public sealed class PseudoChemistryRules : IChemistryRules
 {
-    private const int MinMutationDimension = 2;
+    // Cut fragments can be a single row or column, but never a single molecule.
+    private const int MinMutationDimension = 1;
+    private const int MinMacromoleculeSize = 2;
     internal const int MaxMutationDimension = 6;
     private const int MaxCacheEntries = 65_536;
     // No structural minimum thresholds; the names stay for existing references.
@@ -221,9 +223,9 @@ public sealed class PseudoChemistryRules : IChemistryRules
         }
 
         var profile = EvaluateInternal(candidate).Profile;
-        if (profile.SynthesisCost.TotalCount == 0)
+        if (profile.SynthesisCost.TotalCount < MinMacromoleculeSize)
         {
-            reason = "Candidate matrix cannot be completely empty.";
+            reason = "Candidate matrix needs at least two molecules.";
             return false;
         }
 

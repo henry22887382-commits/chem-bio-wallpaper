@@ -56,7 +56,7 @@ internal static class ParameterSpace15D
         LogDim("BaselineFreeScale", 2, 19, p => p.BaselineFreeScale, (p, v) => p with { BaselineFreeScale = v }),
         LogDim("GerminationChance", 4, 23, p => p.GerminationChance, (p, v) => p with { GerminationChance = v }),
         LogDim("MicroColonyChance", 4, 29, p => p.MicroColonyChance, (p, v) => p with { MicroColonyChance = v }),
-        LogDim("MembraneWearRate", 4, 31, p => p.MembraneWearRate, (p, v) => p with { MembraneWearRate = v }),
+        LogRange("MembraneWearRate", 1e-4, 0.5, 31, p => p.MembraneWearRate, (p, v) => p with { MembraneWearRate = v }),
         LogDim("OsmoticCoefficient", 4, 37, p => p.OsmoticCoefficient, (p, v) => p with { OsmoticCoefficient = v }),
         LogDim("ActiveTransportCostScale", 4, 41, p => p.ActiveTransportCostScale, (p, v) => p with { ActiveTransportCostScale = v }),
         LogDim("MaintenancePerMolecule", 4, 43, p => p.MaintenancePerMolecule, (p, v) => p with { MaintenancePerMolecule = v }),
@@ -68,7 +68,10 @@ internal static class ParameterSpace15D
         LogDim("UnsealedMembranePermeability", 2, 71, p => p.UnsealedMembranePermeability, (p, v) => p with { UnsealedMembranePermeability = v }),
         LogDim("AssemblyRate", 4, 73, p => p.AssemblyRate, (p, v) => p with { AssemblyRate = v }),
         LogDim("BondScale", 4, 79, p => p.BondScale, (p, v) => p with { BondScale = v }),
-        LogDim("ActivationScale", 4, 83, p => p.ActivationScale, (p, v) => p with { ActivationScale = v })
+        LogDim("ActivationScale", 4, 83, p => p.ActivationScale, (p, v) => p with { ActivationScale = v }),
+        LogRange("BondBreakRate", 1e-6, 0.2, 89, p => p.BondBreakRate, (p, v) => p with { BondBreakRate = v }),
+        LogDim("MembraneBarrierHeight", 4, 97, p => p.MembraneBarrierHeight, (p, v) => p with { MembraneBarrierHeight = v }),
+        LogDim("GapWeight", 8, 101, p => p.GapWeight, (p, v) => p with { GapWeight = v })
     ];
 
     private static ContinuousDimensionSpec LinearDim(
@@ -84,8 +87,14 @@ internal static class ParameterSpace15D
         Func<SimulationParameters, double, SimulationParameters> setter)
     {
         double center = getter(Defaults);
-        return new(name, center / factor, center * factor, Math.Log(factor * factor) / 100.0, prime, getter, setter, IsLog: true);
+        return LogRange(name, center / factor, center * factor, prime, getter, setter);
     }
+
+    private static ContinuousDimensionSpec LogRange(
+        string name, double min, double max, int prime,
+        Func<SimulationParameters, double> getter,
+        Func<SimulationParameters, double, SimulationParameters> setter) =>
+        new(name, min, max, Math.Log(max / min) / 100.0, prime, getter, setter, IsLog: true);
 
     /// <summary>Maps a parameter value to the search coordinate (ln for log dimensions).</summary>
     public static double ToCoord(ContinuousDimensionSpec dim, double value) =>

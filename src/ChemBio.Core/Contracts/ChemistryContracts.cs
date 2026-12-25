@@ -247,6 +247,82 @@ public sealed class MacromoleculeMatrix
 
         return pool;
     }
+
+    /// <summary>
+    /// The 4-connected pieces holding at least two molecules, each cropped to its own frame.
+    /// Molecules outside every piece are loose; returns this instance when nothing changes.
+    /// </summary>
+    public IReadOnlyList<MacromoleculeMatrix> SplitFragments()
+    {
+        var pieces = new List<MacromoleculeMatrix>(1);
+        var seen = new bool[Cells.Length];
+        var members = new List<int>(Cells.Length);
+
+        for (int start = 0; start < Cells.Length; start++)
+        {
+            if (seen[start] || Cells[start] == FunctionalMoleculeKind.None)
+            {
+                continue;
+            }
+
+            members.Clear();
+            members.Add(start);
+            seen[start] = true;
+            int minR = start / Columns, maxR = minR;
+            int minC = start % Columns, maxC = minC;
+
+            for (int n = 0; n < members.Count; n++)
+            {
+                int r = members[n] / Columns;
+                int c = members[n] % Columns;
+                minR = Math.Min(minR, r);
+                maxR = Math.Max(maxR, r);
+                minC = Math.Min(minC, c);
+                maxC = Math.Max(maxC, c);
+                Visit(r - 1, c);
+                Visit(r + 1, c);
+                Visit(r, c - 1);
+                Visit(r, c + 1);
+            }
+
+            if (members.Count < 2)
+            {
+                continue;
+            }
+
+            int rows = maxR - minR + 1;
+            int cols = maxC - minC + 1;
+            if (rows == Rows && cols == Columns && members.Count == GetMoleculeCost().TotalCount)
+            {
+                return [this];
+            }
+
+            var cropped = new FunctionalMoleculeKind[rows * cols];
+            foreach (int i in members)
+            {
+                cropped[(((i / Columns) - minR) * cols) + (i % Columns) - minC] = Cells[i];
+            }
+
+            pieces.Add(new MacromoleculeMatrix(rows, cols, cropped));
+        }
+
+        return pieces;
+
+        void Visit(int r, int c)
+        {
+            if ((uint)r >= (uint)Rows || (uint)c >= (uint)Columns)
+            {
+                return;
+            }
+
+            int i = (r * Columns) + c;
+            if (!seen[i] && Cells[i] != FunctionalMoleculeKind.None)
+            {
+                seen[i] = true;
+                members.Add(i);
+            }
+        }
+    }
 }
 
 /// <summary>
