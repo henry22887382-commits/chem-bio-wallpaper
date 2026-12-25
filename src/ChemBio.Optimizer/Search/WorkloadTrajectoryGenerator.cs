@@ -34,7 +34,8 @@ internal static class WorkloadTrajectoryGenerator
 
     public static IReadOnlyList<WorkloadStep> GenerateTrajectory(
         int ticksPerTrial,
-        int baseSeed)
+        int baseSeed,
+        bool calm = false)
     {
         int safeTicks = Math.Max(1, ticksPerTrial);
         var mapper = ModuleResolver.Resolve<IEnvironmentMapper, PlaceholderEnvironmentMapper>(
@@ -122,7 +123,7 @@ internal static class WorkloadTrajectoryGenerator
 
                 double inflowFactor = Math.Clamp((1.0 + ouInflow) * jumpInflowScale, 0.35, 2.15);
                 var driftedInflow = ScaleInflow(basePulse.MoleculeInflow, inflowFactor);
-                double driftedDisturbance = Math.Clamp(basePulse.DisturbanceIntensity + ouDisturbance + jumpDisturbBoost, 0.02, 1.45);
+                double driftedDisturbance = Math.Clamp(basePulse.DisturbanceIntensity + ouDisturbance + jumpDisturbBoost, 0.0, 1.45);
                 double driftedEase = Math.Clamp(basePulse.ReactionEase + ouReactionEase + jumpEaseShift, 0.20, 1.85);
                 double driftedDiffusion = Math.Clamp(basePulse.DiffusionRate + ouDiffusion + jumpDiffShift, 0.05, 1.40);
                 double driftedHue = (basePulse.DominantHueShift + (ouInflow * 18.0) + 360.0) % 360.0;
@@ -142,6 +143,13 @@ internal static class WorkloadTrajectoryGenerator
                     DominantHueShift = driftedHue,
                     ActiveHotspotCount = hotspots
                 };
+
+                // Calm variant: same phase schedule, but no environmental change, noise or shocks.
+                if (calm)
+                {
+                    pulse = basePulse with { DisturbanceIntensity = 0.0 };
+                    isJumpShock = false;
+                }
 
                 steps[tick] = new WorkloadStep(tick, phase, telemetry, pulse, isJumpShock);
                 tick++;

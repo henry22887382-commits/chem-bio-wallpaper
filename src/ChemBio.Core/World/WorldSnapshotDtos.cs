@@ -23,7 +23,6 @@ internal sealed class WorldSnapshotDto
     public required WorldOrganismDto[] Organisms { get; init; }
     public EvolutionEventRecord[]? RecentEvents { get; init; }
     public KnownSpeciesEntry[]? KnownSpecies { get; init; }
-    public AttackCooldownEntry[]? AttackCooldowns { get; init; }
 }
 
 internal sealed class WorldOrganismDto
@@ -55,7 +54,3 @@ internal sealed class WorldCellDto
 internal sealed record KnownSpeciesEntry(
     string GenomeSignature,
     string SpeciesId);
-
-internal sealed record AttackCooldownEntry(
-    string OrganismId,
-    long CooldownUntilTick);

@@ -13,13 +13,21 @@ internal static class WorldBiochemistryHelper
     public const int FunctionalMoleculeKindCount = 8;
     public const int TotalMoleculeKindCount = 10;
     public const int MoleculeKindCount = FunctionalMoleculeKindCount;
-    public const double MinMatrixStability = 0.15;
+    // No structural minimum threshold; the name stays for existing references.
+    public const double MinMatrixStability = 0.0;
 
-    public static int ComputeRequiredMembraneBarrier(int macromoleculeCount) =>
-        Math.Max(6, Math.Max(1, macromoleculeCount) * 5);
+    // M / (M + N): M = membrane molecules, N = every molecule inside the membrane (free pool + macromolecule constituents).
+    public static double ComputeBoundaryIntegrity(OrganismState org)
+    {
+        int membrane = org.MembraneBarrierCount;
+        if (membrane <= 0)
+        {
+            return 0.0;
+        }
 
-    public static int ComputeMinMembraneBarrier(int macromoleculeCount) =>
-        Math.Max(2, ComputeRequiredMembraneBarrier(macromoleculeCount) / 4);
+        int inside = org.InternalPool.TotalCount + ComputeMacromoleculeMoleculeCount(org.Macromolecules);
+        return (double)membrane / (membrane + (double)inside);
+    }
 
     public static MoleculePool ComputeMacromoleculesCost(IReadOnlyList<MacromoleculeMatrix> macros)
     {
@@ -41,12 +49,6 @@ internal static class WorldBiochemistryHelper
         }
 
         return total;
-    }
-
-    public static double ComputeMaxEnergyReserve(OrganismState org)
-    {
-        int macroMoleculeCount = ComputeMacromoleculeMoleculeCount(org.Macromolecules);
-        return 24.0 + (org.Macromolecules.Count * 12.0) + (macroMoleculeCount * 1.1);
     }
 
     public static MoleculePool ClampNonNegative(MoleculePool pool) => new(
@@ -129,7 +131,7 @@ internal static class WorldBiochemistryHelper
         double compSim = ComputeCompositionSimilarity(
             ComputeMacromoleculesCost(a.Macromolecules),
             ComputeMacromoleculesCost(b.Macromolecules));
-        return Math.Clamp((0.82 * primarySim) + (0.18 * compSim), 0.0, 1.0);
+        return Math.Clamp(primarySim * compSim, 0.0, 1.0);
     }
 
     public static double ComputeMatrixSimilarity(
@@ -140,7 +142,6 @@ internal static class WorldBiochemistryHelper
         int minRows = Math.Min(a.Rows, b.Rows);
         int minCols = Math.Min(a.Columns, b.Columns);
         int maxArea = Math.Max(a.Rows * a.Columns, b.Rows * b.Columns);
-        int minArea = a.Rows * a.Columns == maxArea ? b.Rows * b.Columns : a.Rows * a.Columns;
 
         if (maxArea <= 0)
         {
@@ -156,11 +157,11 @@ internal static class WorldBiochemistryHelper
             if (mv > bestPositionalScore) bestPositionalScore = mv;
         }
 
-        double normalizedOverlap = bestPositionalScore / (minRows * minCols);
-        double sizeFactor = 0.55 + (0.45 * ((double)minArea / maxArea));
+        // Positions outside the overlap match nothing, so size differences count by themselves.
+        double positionalSim = bestPositionalScore / maxArea;
         double compSim = ComputeCompositionSimilarity(a.GetMoleculeCost(), b.GetMoleculeCost());
 
-        return Math.Clamp((0.72 * normalizedOverlap * sizeFactor) + (0.28 * compSim), 0.0, 1.0);
+        return Math.Clamp(positionalSim * compSim, 0.0, 1.0);
     }
 
     private static double ComputeOverlapScore(
@@ -190,15 +191,13 @@ internal static class WorldBiochemistryHelper
                 }
                 else if (ka != FunctionalMoleculeKind.None && kb != FunctionalMoleculeKind.None)
                 {
-                    double proximity = 0.25;
                     if (defs.TryGetValue(ka, out var da) && defs.TryGetValue(kb, out var db))
                     {
+                        // Polarity and charge both span -1..1, so half the difference is 0..1.
                         double dp = Math.Abs(da.Polarity - db.Polarity) * 0.5;
                         double dc = Math.Abs(da.ChargeBias - db.ChargeBias) * 0.5;
-                        proximity = Math.Clamp(1.0 - (0.55 * dp + 0.45 * dc), 0.0, 1.0);
+                        score += Math.Clamp((1.0 - dp) * (1.0 - dc), 0.0, 1.0);
                     }
-
-                    score += 0.22 + (0.36 * proximity);
                 }
             }
         }
@@ -314,20 +313,15 @@ internal static class WorldBiochemistryHelper
     {
         if (org.Macromolecules.Count > 0)
         {
-            double bestScore = -1.0;
+            // Most reactions wins; stability breaks ties.
             MacromoleculeProfile? bestProfile = null;
             for (int i = 0; i < org.Macromolecules.Count; i++)
             {
                 var p = chemistry.EvaluateMacromolecule(org.Macromolecules[i]);
-                double score = (p.Reactions.Count * 2.0)
-                               + (p.HasCatalyticRole ? 1.5 : 0.0)
-                               + (p.HasReplicationRole ? 1.5 : 0.0)
-                               + (p.HasMembraneRole ? 1.0 : 0.0)
-                               + p.Stability
-                               + Math.Max(0.0, p.EcEfficiencyBonus);
-                if (score > bestScore)
+                if (bestProfile is null
+                    || p.Reactions.Count > bestProfile.Reactions.Count
+                    || (p.Reactions.Count == bestProfile.Reactions.Count && p.Stability > bestProfile.Stability))
                 {
-                    bestScore = score;
                     bestProfile = p;
                 }
             }

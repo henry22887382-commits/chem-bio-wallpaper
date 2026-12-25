@@ -18,16 +18,16 @@ internal sealed record TwoPassOptimizationResult(
 public sealed class EvolutionOptimizerRunner : IOptimizerRunner
 {
     public const int DefaultCarryingCapacity = 2048;
-    public const double MinReactionRate = 0.10;
-    public const double MaxReactionRate = 1.20;
-    public const double MinDiffusionRate = 0.08;
-    public const double MaxDiffusionRate = 1.10;
-    public const double MinMutationRate = 0.01;
-    public const double MaxMutationRate = 0.22;
-    public const double MinInflowMultiplier = 0.40;
-    public const double MaxInflowMultiplier = 2.40;
-    public const double MinDisturbanceSensitivity = 0.15;
-    public const double MaxDisturbanceSensitivity = 1.50;
+    public const double MinReactionRate = 0.0625;
+    public const double MaxReactionRate = 1.00;
+    public const double MinDiffusionRate = 0.00;
+    public const double MaxDiffusionRate = 0.30;
+    public const double MinMutationChance = 0.01;
+    public const double MaxMutationChance = 0.16;
+    public const double MinInflowMultiplier = 0.50;
+    public const double MaxInflowMultiplier = 2.00;
+    public const double MinDisturbanceSensitivity = 0.125;
+    public const double MaxDisturbanceSensitivity = 2.00;
 
     private static readonly (int Width, int Height)[] GridScaleCandidates =
     [
@@ -56,6 +56,7 @@ public sealed class EvolutionOptimizerRunner : IOptimizerRunner
             var candidates = BuildPass1Candidates(seedParameters, safeTrials);
             var evaluations = EvaluateBatch(candidates, chemistry, trajectory);
             var (best, conservedCount) = SelectBestAndCountConserved(evaluations);
+            RequireSurvivor(best, evaluations);
             string summary = BuildSinglePassSummary(best, safeTrials, safeTicks, conservedCount);
 
             return new OptimizationResult(
@@ -93,8 +94,10 @@ public sealed class EvolutionOptimizerRunner : IOptimizerRunner
         var p1Candidates = BuildPass1Candidates(seedParameters, safeP1Trials);
         var p1Evaluations = EvaluateBatch(p1Candidates, chemistry, p1Trajectory);
         var (p1Best, p1Conserved) = SelectBestAndCountConserved(p1Evaluations);
+        RequireSurvivor(p1Best, p1Evaluations);
 
         var elites = p1Evaluations
+            .Where(e => !e.Eliminated)
             .OrderByDescending(e => e.Conserved)
             .ThenByDescending(e => e.FitnessScore)
             .ThenBy(e => e.TrialIndex)
@@ -107,6 +110,7 @@ public sealed class EvolutionOptimizerRunner : IOptimizerRunner
         var p2Candidates = BuildPass2Candidates(elites, safeP2Trials, seedParameters.RandomSeed);
         var p2Evaluations = EvaluateBatch(p2Candidates, chemistry, p2Trajectory);
         var (p2Best, p2Conserved) = SelectBestAndCountConserved(p2Evaluations);
+        RequireSurvivor(p2Best, p2Evaluations);
 
         string summary = BuildTwoPassSummary(
             p1Best, safeP1Trials, safeP1Ticks, p1Conserved,
@@ -185,13 +189,13 @@ public sealed class EvolutionOptimizerRunner : IOptimizerRunner
                 : Math.Clamp((int)Math.Floor(uGrid * GridScaleCandidates.Length), 0, GridScaleCandidates.Length - 1);
             var (gridW, gridH) = GridScaleCandidates[gridIdx];
 
-            candidates[t] = new SimulationParameters
+            candidates[t] = seedParameters with
             {
                 GridWidth = gridW,
                 GridHeight = gridH,
                 BaseReactionRate = RoundTo(Lerp(MinReactionRate, MaxReactionRate, uReact), 4),
                 BaseDiffusionRate = RoundTo(Lerp(MinDiffusionRate, MaxDiffusionRate, uDiff), 4),
-                MutationRate = RoundTo(Lerp(MinMutationRate, MaxMutationRate, uMut), 4),
+                MutationChance = RoundTo(Lerp(MinMutationChance, MaxMutationChance, uMut), 4),
                 InflowMultiplier = RoundTo(Lerp(MinInflowMultiplier, MaxInflowMultiplier, uInflow), 4),
                 DisturbanceSensitivity = RoundTo(Lerp(MinDisturbanceSensitivity, MaxDisturbanceSensitivity, uDisturb), 4),
                 CarryingCapacity = DefaultCarryingCapacity,
@@ -239,13 +243,13 @@ public sealed class EvolutionOptimizerRunner : IOptimizerRunner
 
             var gridOwner = rng.NextDouble() < alpha ? a : b;
 
-            candidates[t] = new SimulationParameters
+            candidates[t] = gridOwner with
             {
                 GridWidth = gridOwner.GridWidth,
                 GridHeight = gridOwner.GridHeight,
                 BaseReactionRate = PerturbClamp(Lerp(a.BaseReactionRate, b.BaseReactionRate, alpha), MinReactionRate, MaxReactionRate, jitterScale, rng),
                 BaseDiffusionRate = PerturbClamp(Lerp(a.BaseDiffusionRate, b.BaseDiffusionRate, alpha), MinDiffusionRate, MaxDiffusionRate, jitterScale, rng),
-                MutationRate = PerturbClamp(Lerp(a.MutationRate, b.MutationRate, alpha), MinMutationRate, MaxMutationRate, jitterScale, rng),
+                MutationChance = PerturbClamp(Lerp(a.MutationChance, b.MutationChance, alpha), MinMutationChance, MaxMutationChance, jitterScale, rng),
                 InflowMultiplier = PerturbClamp(Lerp(a.InflowMultiplier, b.InflowMultiplier, alpha), MinInflowMultiplier, MaxInflowMultiplier, jitterScale, rng),
                 DisturbanceSensitivity = PerturbClamp(Lerp(a.DisturbanceSensitivity, b.DisturbanceSensitivity, alpha), MinDisturbanceSensitivity, MaxDisturbanceSensitivity, jitterScale, rng),
                 CarryingCapacity = DefaultCarryingCapacity,
@@ -265,10 +269,18 @@ public sealed class EvolutionOptimizerRunner : IOptimizerRunner
 
     private static bool IsBetterTrial(TrialEvaluation candidate, TrialEvaluation currentBest)
     {
+        if (candidate.Eliminated != currentBest.Eliminated) return currentBest.Eliminated;
         if (candidate.Conserved != currentBest.Conserved) return candidate.Conserved;
         if (candidate.FitnessScore > currentBest.FitnessScore + 1e-9) return true;
         if (Math.Abs(candidate.FitnessScore - currentBest.FitnessScore) <= 1e-9) return candidate.TrialIndex < currentBest.TrialIndex;
         return false;
+    }
+
+    private static void RequireSurvivor(TrialEvaluation best, TrialEvaluation[] evaluations)
+    {
+        if (!best.Eliminated) return;
+        throw new InvalidOperationException(
+            $"全部 {evaluations.Length} 組候選都撞到族群上限而淘汰（撐最久撞在第 {evaluations.Max(e => e.CapHitTick)} 步），沒有最佳解。");
     }
 
     private static string BuildSinglePassSummary(
@@ -281,9 +293,11 @@ public sealed class EvolutionOptimizerRunner : IOptimizerRunner
         var s = best.FinalStats;
         return
             $"單階段尋優 {trials}×{ticksPerTrial}（守恆 {conservedCount}/{trials}，Conserved={best.Conserved}）｜" +
-            $"Grid={p.GridWidth}x{p.GridHeight} Cap={p.CarryingCapacity} React={p.BaseReactionRate:F4} Diff={p.BaseDiffusionRate:F4} Mut={p.MutationRate:F4} Inflow={p.InflowMultiplier:F4} Disturb={p.DisturbanceSensitivity:F4}｜" +
+            $"Grid={p.GridWidth}x{p.GridHeight} Cap={p.CarryingCapacity} React={p.BaseReactionRate:F4} Diff={p.BaseDiffusionRate:F4} Mut={p.MutationChance:F4} Inflow={p.InflowMultiplier:F4} Disturb={p.DisturbanceSensitivity:F4}｜" +
             $"存活={s.ActiveOrganismCount} 物種={s.DistinctSpeciesCount}(累積={best.ObservedUniqueSpeciesCount}/峰={best.PeakSpeciesCount}) Gen={best.MaxGeneration}(均={best.MeanGeneration:F2}) 大分子/細胞={best.FinalAvgMacromoleculesPerCell:F2}｜" +
-            $"總分={best.FitnessScore:F2}/400 [平衡={best.BalanceScore:F1} 分工={best.SpecializationScore:F1} 廢物與膜={best.WasteMembraneScore:F1} 漂移適應={best.DriftShockScore:F1}]";
+            $"總分={best.FitnessScore:F2}/400 [平衡={best.BalanceScore:F1} 分工={best.SpecializationScore:F1} 廢物與膜={best.WasteMembraneScore:F1} 漂移適應={best.DriftShockScore:F1}]" +
+            Environment.NewLine +
+            $"全部參數：{ParameterSpace15D.FormatAll(p)}";
     }
 
     private static string BuildTwoPassSummary(
@@ -299,7 +313,9 @@ public sealed class EvolutionOptimizerRunner : IOptimizerRunner
             Environment.NewLine +
             $"進步幅度：總分={p2.FitnessScore - p1.FitnessScore:+0.00;-0.00;0.00} [平衡={p2.BalanceScore - p1.BalanceScore:+0.0;-0.0;0.0}, 分工={p2.SpecializationScore - p1.SpecializationScore:+0.0;-0.0;0.0}, 廢物與膜={p2.WasteMembraneScore - p1.WasteMembraneScore:+0.0;-0.0;0.0}, 漂移={p2.DriftShockScore - p1.DriftShockScore:+0.0;-0.0;0.0}]" +
             Environment.NewLine +
-            $"最佳參數：Grid={p.GridWidth}x{p.GridHeight} Cap={p.CarryingCapacity} React={p.BaseReactionRate:F4} Diff={p.BaseDiffusionRate:F4} Mut={p.MutationRate:F4} Inflow={p.InflowMultiplier:F4} Disturb={p.DisturbanceSensitivity:F4} Seed={p.RandomSeed}" +
+            $"最佳參數：Grid={p.GridWidth}x{p.GridHeight} Cap={p.CarryingCapacity} React={p.BaseReactionRate:F4} Diff={p.BaseDiffusionRate:F4} Mut={p.MutationChance:F4} Inflow={p.InflowMultiplier:F4} Disturb={p.DisturbanceSensitivity:F4} Seed={p.RandomSeed}" +
+            Environment.NewLine +
+            $"全部參數：{ParameterSpace15D.FormatAll(p)}" +
             Environment.NewLine +
             $"期末狀態：存活={s.ActiveOrganismCount}(峰={p2.PeakOrganismCount}) 物種={s.DistinctSpeciesCount}(累積={p2.ObservedUniqueSpeciesCount}/峰={p2.PeakSpeciesCount}) Gen={p2.MaxGeneration}(均={p2.MeanGeneration:F2}) 每細胞大分子={p2.FinalAvgMacromoleculesPerCell:F2}(均={p2.MeanMacromoleculesPerCell:F2}) 膜AB={p2.FinalAvgMembraneAb:F2} 完整度={p2.FinalAvgBoundaryIntegrity:F3}" +
             Environment.NewLine +

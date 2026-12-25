@@ -6,19 +6,29 @@ public sealed record SimulationParameters
     public int GridHeight { get; init; } = 9;
     public double BaseReactionRate { get; init; } = 0.25;
     public double BaseDiffusionRate { get; init; } = 0.15;
-    public double MutationRate { get; init; } = 0.04;
+    public double MutationChance { get; init; } = 0.04;
     public double InflowMultiplier { get; init; } = 1.0;
     public double DisturbanceSensitivity { get; init; } = 0.5;
     public int CarryingCapacity { get; init; } = 64;
     public int RandomSeed { get; init; } = 42;
     public double BaselineFreeScale { get; init; } = 1.0;
-    public double SporeGerminationScale { get; init; } = 1.0;
-    public double MembraneWearScale { get; init; } = 1.0;
-    public double OsmoticPressureScale { get; init; } = 1.0;
+    public double GerminationChance { get; init; } = 0.09;
+    public double MicroColonyChance { get; init; } = 0.045;
+    public double MembraneWearRate { get; init; } = 0.05;
+    public double OsmoticCoefficient { get; init; } = 1.0;
     public double ActiveTransportCostScale { get; init; } = 1.0;
-    public double UpkeepScale { get; init; } = 1.0;
+    public double MaintenancePerMolecule { get; init; } = 0.02;
+    public double OutflowRate { get; init; } = 0.0002;
     public double SpatialGradientStrength { get; init; } = 0.0;
     public double EcRiskRewardScale { get; init; } = 1.0;
+    public double BrownianDriftProbability { get; init; } = 0.02;
+    public double EnvironmentalChargeRate { get; init; } = 0.05;
+    public double UnsealedMembranePermeability { get; init; } = 1.0;
+    // k in the macromolecule assembly odds x = k * (HC + CR + RM of the parent) * (1 + parent cutting strength).
+    public double AssemblyRate { get; init; } = 1.0;
+    // Chemistry knobs: bond energy scale and activation energy scale of the pseudo-chemistry rules.
+    public double BondScale { get; init; } = 1.0;
+    public double ActivationScale { get; init; } = 1.0;
 }
 
 public readonly record struct GridCellSnapshot(
@@ -70,7 +80,12 @@ public sealed record WorldRenderSnapshot(
     IReadOnlyList<OrganismState> Organisms,
     IReadOnlyList<DominantSpeciesSummary> DominantSpecies,
     IReadOnlyList<EvolutionEventRecord> RecentEvents,
-    WorldStats Stats);
+    WorldStats Stats)
+{
+    // Chemistry knobs the simulation is running with, so views evaluate macromolecules the same way.
+    public double BondScale { get; init; } = 1.0;
+    public double ActivationScale { get; init; } = 1.0;
+}
 
 public interface IWorldSimulation
 {

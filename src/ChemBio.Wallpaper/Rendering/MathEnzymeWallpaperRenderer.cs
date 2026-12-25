@@ -37,7 +37,7 @@ public sealed class MathEnzymeWallpaperRenderer : IWallpaperRenderer, IBgraFrame
     private const int SecB = 96;
 
     private readonly object _sync = new();
-    private readonly PseudoChemistryRules _chemistry = new();
+    private PseudoChemistryRules _chemistry = new();
     private readonly LookaheadSnapshotBuffer _lookahead = new();
     private readonly RegionBlockLayout _layout = new();
     private readonly DynamicCellMotion _motion = new();
@@ -301,6 +301,14 @@ public sealed class MathEnzymeWallpaperRenderer : IWallpaperRenderer, IBgraFrame
 
             _frameCounter++;
             _rebakesThisFrame = 0;
+
+            // Draw with the same chemistry knobs the simulation runs with.
+            var rules = _chemistry.WithScales(snapshot.BondScale, snapshot.ActivationScale);
+            if (!ReferenceEquals(rules, _chemistry))
+            {
+                _chemistry = rules;
+                _macroCache.Clear();
+            }
 
             bool deterministic = deterministicTimeSec.HasValue;
             double dt;

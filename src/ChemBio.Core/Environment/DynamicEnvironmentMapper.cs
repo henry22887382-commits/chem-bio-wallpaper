@@ -3,8 +3,10 @@ using ChemBio.Core.Contracts;
 namespace ChemBio.Core.EnvMapping;
 
 /// <summary>
-/// Pure, deterministic, zero-I/O mapper from static hardware profile and live system telemetry
+/// Deterministic, zero-I/O mapper from static hardware profile and live system telemetry
 /// to an 8-category <see cref="MoleculePool"/> environment pulse.
+/// Stateful: <see cref="EnvironmentPulse.DisturbanceIntensity"/> depends on the preceding samples,
+/// so the same sample sequence yields the same pulse sequence. Not thread-safe.
 /// </summary>
 [TreeModule(Priority = 10)]
 public sealed class DynamicEnvironmentMapper : IEnvironmentMapper
@@ -15,6 +17,14 @@ public sealed class DynamicEnvironmentMapper : IEnvironmentMapper
     private const double MaxDiffusionRate = 0.55;
     private const double BytesPerKb = 1024.0;
     private const double IoLogDenominator = 6.5;
+    private const int DisturbanceWindowSamples = 30;
+
+    private readonly double[] _changes = new double[DisturbanceWindowSamples];
+    private int _nextChange;
+    private double? _previousCpu;
+    private double? _previousMemory;
+    private double? _previousDisk;
+    private double? _previousNetwork;
 
     public EnvironmentPulse MapToEnvironmentPulse(HardwareProfile hardware, SystemTelemetrySample telemetry)
     {
@@ -64,10 +74,15 @@ public sealed class DynamicEnvironmentMapper : IEnvironmentMapper
             circadian,
             circadianDayArc);
 
-        double disturbanceIntensity = Math.Clamp(
-            0.08 + (0.42 * cpuLoad) + (0.32 * coreImbalance) + (0.13 * Math.Max(diskActivity, netActivity)),
-            0.05,
-            0.95);
+        double disturbanceIntensity = UpdateDisturbance(
+            double.IsFinite(telemetry.TotalCpuLoad) || validCoreCount > 0 ? cpuLoad : null,
+            double.IsFinite(telemetry.MemoryUtilization) ? memUtil : null,
+            double.IsFinite(telemetry.DiskReadBytesPerSec) && double.IsFinite(telemetry.DiskWriteBytesPerSec)
+                ? diskActivity
+                : null,
+            double.IsFinite(telemetry.NetworkReceiveBytesPerSec) && double.IsFinite(telemetry.NetworkSendBytesPerSec)
+                ? netActivity
+                : null);
 
         double reactionEase = ComputeReactionEase(cpuLoad, coreImbalance, memUtil, powerSource, batteryLevel, circadianWave);
         double diffusionRate = ComputeDiffusionRate(cpuLoad, memUtil, netActivity, powerSource, batteryLevel, circadianWave);
@@ -91,6 +106,40 @@ public sealed class DynamicEnvironmentMapper : IEnvironmentMapper
             DiffusionRate: diffusionRate,
             DominantHueShift: dominantHueShift,
             ActiveHotspotCount: activeHotspotCount);
+    }
+
+    // Largest sample-to-sample change among the four channels, averaged over a sliding window.
+    // Samples not yet seen count as unchanged.
+    private double UpdateDisturbance(double? cpu, double? memory, double? disk, double? network)
+    {
+        double change = Math.Max(
+            Math.Max(TakeChange(ref _previousCpu, cpu), TakeChange(ref _previousMemory, memory)),
+            Math.Max(TakeChange(ref _previousDisk, disk), TakeChange(ref _previousNetwork, network)));
+
+        _changes[_nextChange] = change;
+        _nextChange = (_nextChange + 1) % DisturbanceWindowSamples;
+
+        // Summed afresh each time so a steady signal returns exactly to zero.
+        double sum = 0.0;
+        foreach (double value in _changes)
+        {
+            sum += value;
+        }
+
+        return sum / DisturbanceWindowSamples;
+    }
+
+    // A missing (non-finite) reading leaves the channel's last good value in place.
+    private static double TakeChange(ref double? previous, double? current)
+    {
+        if (current is not double value)
+        {
+            return 0.0;
+        }
+
+        double change = previous is double last ? Math.Abs(value - last) : 0.0;
+        previous = value;
+        return change;
     }
 
     private static (double HardwareScale, int MaxHotspots) ComputeHardwareBaseline(HardwareProfile hardware)

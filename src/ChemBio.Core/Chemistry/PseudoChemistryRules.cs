@@ -16,11 +16,37 @@ public sealed class PseudoChemistryRules : IChemistryRules
     private const int MinMutationDimension = 2;
     internal const int MaxMutationDimension = 6;
     private const int MaxCacheEntries = 65_536;
-    internal const double MinMatrixStability = 0.15;
-    internal const double MinOrganMeanStability = 0.22;
-    internal const double MinPipelineCoupling = 0.05;
+    // No structural minimum thresholds; the names stay for existing references.
+    internal const double MinMatrixStability = 0.0;
+    internal const double MinOrganMeanStability = 0.0;
+    internal const double MinPipelineCoupling = 0.0;
 
     private readonly ConcurrentDictionary<string, EvaluatedMacromoleculeData> _evaluationCache = new(StringComparer.Ordinal);
+    private readonly double _bondScale;
+    private readonly double _activationScale;
+
+    public PseudoChemistryRules()
+        : this(1.0, 1.0)
+    {
+    }
+
+    /// <param name="bondScale">How firm a bond is.</param>
+    /// <param name="activationScale">How hard a reaction is to start.</param>
+    public PseudoChemistryRules(double bondScale = 1.0, double activationScale = 1.0)
+    {
+        _bondScale = SanitizeScale(bondScale);
+        _activationScale = SanitizeScale(activationScale);
+    }
+
+    /// <summary>Rules running with the given scales; returns this instance when they already match.</summary>
+    public PseudoChemistryRules WithScales(double bondScale, double activationScale) =>
+        SanitizeScale(bondScale) == _bondScale && SanitizeScale(activationScale) == _activationScale
+            ? this
+            : new PseudoChemistryRules(bondScale, activationScale);
+
+    // NaN or infinity falls back to the default; a negative scale means zero.
+    private static double SanitizeScale(double scale) =>
+        double.IsFinite(scale) ? Math.Max(0.0, scale) : 1.0;
 
     public IReadOnlyDictionary<FunctionalMoleculeKind, FunctionalMoleculeDef> MoleculeDefinitions =>
         MoleculeBiochemistryTable.Definitions;
@@ -162,7 +188,7 @@ public sealed class PseudoChemistryRules : IChemistryRules
         }
 
         if (!double.IsFinite(organ.Capabilities.PipelineCouplingScore) ||
-            organ.Capabilities.PipelineCouplingScore <= MinPipelineCoupling)
+            organ.Capabilities.PipelineCouplingScore < MinPipelineCoupling)
         {
             reason = $"Pipeline coupling score ({organ.Capabilities.PipelineCouplingScore:F2}) is too low for sustained reaction flux.";
             return false;
@@ -219,7 +245,7 @@ public sealed class PseudoChemistryRules : IChemistryRules
             return cached;
         }
 
-        var computed = MacromoleculeTopologyAnalyzer.Analyze(matrix);
+        var computed = MacromoleculeTopologyAnalyzer.Analyze(matrix, _bondScale, _activationScale);
         if (_evaluationCache.Count < MaxCacheEntries)
         {
             return _evaluationCache.GetOrAdd(signature, computed);
@@ -239,86 +265,27 @@ public sealed class PseudoChemistryRules : IChemistryRules
     {
         var profile = data.Profile;
         var topology = data.Topology;
-        var cost = profile.SynthesisCost;
-        double n = Math.Max(1.0, cost.TotalCount);
         double bonds = Math.Max(1.0, topology.BondCount);
 
-        double abShare = cost.AmphiphilicBarrier / n;
-        double crShare = cost.CatalyticResidue / n;
-        double ecShare = cost.EnergyCarrier / n;
-        double tmShare = cost.TemplateMonomer / n;
-        double rmShare = cost.RedoxMediator / n;
-        double alShare = cost.AllostericLigand / n;
-        double tcShare = cost.TransmembraneCarrier / n;
-        double hcShare = cost.HydrolyticCleaver / n;
+        // Each capability is the coupling strength per bond of the bonds that perform it.
+        double containment = profile.Stability * (1.0 - profile.Permeability);
 
-        double sealDensity = topology.StructuralSealStrength / bonds;
-        double activeDensity = topology.ActiveSiteStrength / bonds;
-        double energyDensity = topology.EnergyTransferStrength / bonds;
-        double templateDensity = topology.TemplatePairingStrength / bonds;
-        double redoxDensity = topology.RedoxCoupleStrength / bonds;
-        double gateDensity = topology.RegulatoryGateStrength / bonds;
-        double cleavageDensity = topology.CleavageStressStrength / bonds;
-
-        double exergonicFlux = 0.0;
-        double barrierSynthFlux = 0.0;
-        double templateSynthFlux = 0.0;
-        double hydrolysisFlux = 0.0;
-        for (int i = 0; i < profile.Reactions.Count; i++)
+        double selectiveExchange = 0.0;
+        if (profile.GatePermeability is { Length: > 0 } gate)
         {
-            var rx = profile.Reactions[i];
-            if (rx.EnergyDelta > 0.0)
+            for (int i = 0; i < gate.Length; i++)
             {
-                exergonicFlux += rx.EnergyDelta * rx.BaseRate;
+                selectiveExchange += gate[i];
             }
 
-            if (rx.Outputs.AmphiphilicBarrier > rx.Inputs.AmphiphilicBarrier)
-            {
-                barrierSynthFlux += rx.BaseRate;
-            }
-
-            if (rx.Outputs.TemplateMonomer > rx.Inputs.TemplateMonomer)
-            {
-                templateSynthFlux += rx.BaseRate;
-            }
-
-            if (rx.Inputs.HydrolyticCleaver > 0 && rx.Outputs.HydrolyticCleaver > 0)
-            {
-                hydrolysisFlux += rx.BaseRate;
-            }
+            selectiveExchange /= gate.Length;
         }
 
-        double containment = profile.Stability * (0.35 + (0.35 * (1.0 - profile.Permeability)) + (0.20 * abShare) + (0.10 * SmoothSaturate(sealDensity, 1.0)));
-
-        double gatingQuality = SmoothSaturate((tcShare * 2.4) + (alShare * 0.9) + (gateDensity * 0.6), 1.0);
-        double selectiveExchange = (profile.Permeability * (0.30 + (0.70 * gatingQuality))) + (tcShare * 0.35) + (SmoothSaturate(topology.TransportBridgeCount / bonds, 1.0) * 0.15);
-
-        double energyGeneration =
-            (SmoothSaturate(exergonicFlux / 1.45, 0.85) * 0.42)
-            + ((rmShare + (0.7 * ecShare)) * 0.34)
-            + (SmoothSaturate((redoxDensity + energyDensity) * 0.85, 0.85) * 0.24);
-        energyGeneration *= 0.65 + (0.35 * profile.Stability);
-
-        double biosynthesis =
-            ((crShare + (0.65 * alShare)) * 0.42)
-            + (SmoothSaturate(activeDensity + (0.4 * gateDensity), 0.85) * 0.30)
-            + (SmoothSaturate((barrierSynthFlux + (0.5 * templateSynthFlux)) / 0.70, 0.85) * 0.28);
-
-        double replicationThroughput =
-            ((tmShare + (0.35 * crShare)) * 0.46)
-            + (SmoothSaturate(templateDensity * 1.4, 0.85) * 0.30)
-            + (SmoothSaturate(templateSynthFlux / 0.40, 0.85) * 0.24);
-
-        double motilityDrive =
-            ((ecShare + tcShare + (0.35 * abShare)) * 0.34)
-            + (topology.PolarityGradient * 0.34)
-            + (SmoothSaturate(energyDensity * 1.1, 0.85) * 0.18)
-            + (SmoothSaturate(exergonicFlux / 1.80, 0.85) * 0.14);
-
-        double externalHydrolysis =
-            (hcShare * 0.62)
-            + (SmoothSaturate(cleavageDensity * 0.9, 0.85) * 0.22)
-            + (SmoothSaturate(hydrolysisFlux / 0.55, 0.85) * 0.16);
+        double energyGeneration = (topology.RedoxCoupleStrength + topology.EnergyTransferStrength) / bonds;
+        double biosynthesis = topology.ActiveSiteStrength / bonds;
+        double replicationThroughput = topology.TemplatePairingStrength / bonds;
+        double motilityDrive = topology.PolarityGradient;
+        double externalHydrolysis = topology.CleavageStressStrength / bonds;
 
         return (
             ClampUnit(containment),
@@ -344,42 +311,12 @@ public sealed class PseudoChemistryRules : IChemistryRules
             sequentialSum += ComputeDirectedPipelineCoupling(evaluated[i].Profile, evaluated[i + 1].Profile);
         }
 
-        double sequentialScore = sequentialSum / pairs;
-        double feedbackScore = ComputeDirectedPipelineCoupling(evaluated[^1].Profile, evaluated[0].Profile);
-        double blended = (0.80 * sequentialScore) + (0.20 * Math.Max(sequentialScore, feedbackScore));
-        return ClampUnit(blended);
+        return ClampUnit(sequentialSum / pairs);
     }
 
     private static double ComputeSingleMatrixSelfCoupling(MacromoleculeProfile profile)
     {
-        var reactions = profile.Reactions;
-        if (reactions.Count == 0)
-        {
-            return 0.0;
-        }
-
-        if (reactions.Count == 1)
-        {
-            return 0.45;
-        }
-
-        double scoreSum = 0.0;
-        int pairs = 0;
-        for (int i = 0; i < reactions.Count; i++)
-        {
-            for (int j = 0; j < reactions.Count; j++)
-            {
-                if (i == j)
-                {
-                    continue;
-                }
-
-                pairs++;
-                scoreSum += ScoreReactionHandoff(reactions[i], reactions[j]);
-            }
-        }
-
-        return pairs == 0 ? 0.45 : ClampUnit(0.35 + (0.50 * SmoothSaturate(scoreSum / pairs, 0.50)));
+        return ComputeDirectedPipelineCoupling(profile, profile);
     }
 
     private static double ComputeDirectedPipelineCoupling(MacromoleculeProfile upstream, MacromoleculeProfile downstream)
@@ -402,40 +339,20 @@ public sealed class PseudoChemistryRules : IChemistryRules
             }
         }
 
-        return ClampUnit(0.18 + (0.82 * SmoothSaturate(scoreSum / totalPairs, 0.55)));
+        return ClampUnit(scoreSum / totalPairs);
     }
 
+    // Share of the downstream reaction's input molecules that the upstream reaction puts out.
     private static double ScoreReactionHandoff(ReactionEquation upstream, ReactionEquation downstream)
     {
-        bool netHandoff = false;
-        bool sharedSpecies = false;
-
+        int supplied = 0;
         for (int i = 1; i <= MoleculeBiochemistryTable.CategoryCount; i++)
         {
             var kind = (FunctionalMoleculeKind)i;
-            int upOut = upstream.Outputs.GetCount(kind);
-            int downIn = downstream.Inputs.GetCount(kind);
-            if (upOut <= 0 || downIn <= 0)
-            {
-                continue;
-            }
-
-            sharedSpecies = true;
-            bool upNetProduced = upOut > upstream.Inputs.GetCount(kind);
-            bool downNetConsumed = downIn > downstream.Outputs.GetCount(kind);
-            if (upNetProduced && downNetConsumed)
-            {
-                netHandoff = true;
-                break;
-            }
+            supplied += Math.Min(upstream.Outputs.GetCount(kind), downstream.Inputs.GetCount(kind));
         }
 
-        if (netHandoff)
-        {
-            return 1.0;
-        }
-
-        return sharedSpecies ? 0.35 : 0.0;
+        return (double)supplied / downstream.Inputs.TotalCount;
     }
 
     private static string BuildDynamicCapabilityLabel(OrganCapabilityProfile cap)

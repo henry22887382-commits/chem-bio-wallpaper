@@ -1,4 +1,5 @@
 using ChemBio.Core;
+using ChemBio.Core.Chemistry;
 using ChemBio.Core.Contracts;
 using ChemBio.Core.Placeholders;
 
@@ -52,7 +53,13 @@ internal sealed record TrialEvaluation(
     double SelectionAdvantageScore = 0.0,
     double SelectionIntegrityAdvantage = 0.0,
     double SelectionEnergyAdvantage = 0.0,
-    double SelectionSurvivalAdvantage = 0.0);
+    double SelectionSurvivalAdvantage = 0.0,
+    int CapHitTick = 0)
+{
+    // Tick (1-based) at which the memory-safety population cap was reached; such a trial is discarded.
+    public bool Eliminated => CapHitTick > 0;
+    public bool Eligible => Conserved && !Eliminated;
+}
 
 internal static class TrialEvaluator
 {
@@ -69,6 +76,12 @@ internal static class TrialEvaluator
         var sim = ModuleResolver.Resolve<IWorldSimulation, PlaceholderWorldSimulation>(
             typeof(TrialEvaluator).Assembly,
             typeof(IWorldSimulation).Assembly);
+
+        // Score with the same chemistry knobs the candidate's simulation runs with.
+        if (chemistry is PseudoChemistryRules rules)
+        {
+            chemistry = rules.WithScales(candidate.BondScale, candidate.ActivationScale);
+        }
 
         sim.Initialize(candidate, chemistry);
 
@@ -173,6 +186,9 @@ internal static class TrialEvaluator
         int explosionThreshold = Math.Max(1, (int)Math.Ceiling(capacity * 0.88));
 
         WorldStats? latestStats = null;
+        // Same memory-safety cap as EvolutionWorldSimulation.TryDivide.
+        int memorySafetyPopLimit = Math.Max(ParameterSpace15D.CarryingCapacityFuse, candidate.CarryingCapacity);
+        int previousCount = 0;
 
         for (int i = 0; i < totalTicks; i++)
         {
@@ -187,6 +203,14 @@ internal static class TrialEvaluator
             {
                 return BuildNonConservedResult(trialIndex, candidate, stats, maxConservedDiff);
             }
+
+            if (ReachedPopulationCap(sim, stats.ActiveOrganismCount, previousCount, memorySafetyPopLimit))
+            {
+                return BuildNonConservedResult(trialIndex, candidate, stats, maxConservedDiff)
+                    with { Conserved = true, CapHitTick = i + 1 };
+            }
+
+            previousCount = stats.ActiveOrganismCount;
 
             int phaseIdx = (int)step.Phase;
             var phaseAcc = phaseAccumulators[phaseIdx];
@@ -628,6 +652,17 @@ internal static class TrialEvaluator
         }
 
         return true;
+    }
+
+    // TryDivide counts cells that died earlier in the same tick until they are removed, so the cap can refuse
+    // divisions while the end-of-tick count stays just below it: previous count + this tick's daughters.
+    private static bool ReachedPopulationCap(IWorldSimulation sim, int count, int previousCount, int limit)
+    {
+        if (count >= limit) return true;
+        if (previousCount * 2L < limit) return false; // each cell divides at most once per tick
+
+        int daughters = sim.GetRenderSnapshot().Organisms.Count(o => o.AgeTicks == 0 && o.Generation > 1);
+        return previousCount + daughters >= limit;
     }
 
     private static TrialEvaluation BuildNonConservedResult(
